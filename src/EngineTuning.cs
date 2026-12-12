@@ -49,9 +49,10 @@ namespace BasaltLauncher
         public int ConversationCacheMib;
         public int ConversationCacheDiskMib;
         public bool SupportsConversationCache;
-        // Reasoning strength knobs the engine exposes as MODEL_OPTIONS. They
-        // are engine-version capabilities, not model-architecture facts, so
-        // support is probed per installed engine build, never assumed.
+        // Reasoning strength knobs the Python server serves as MODEL_OPTIONS
+        // (serve/config.py). They are server-side config keys, not engine
+        // binary flags, so --help never documents them and the config schema
+        // is the authoritative source of their availability.
         public bool SupportsReasoningEffort;
         // "" = the key is absent and the engine template decides.
         public string ReasoningEffort = "";
@@ -66,8 +67,11 @@ namespace BasaltLauncher
         public bool SupportsAnswerRoom;
         // "" = not chosen (omit). "auto" or a number string.
         public string AnswerRoom = "";
-        // True when the installed engine documents at least one of the
-        // reasoning knobs above; the tuning dialog shows the card only then.
+        // True when the reasoning knobs above are available — they are part
+        // of the config schema served by the Python server, so this is always
+        // true in every documented build and the tuning dialog always shows
+        // the card. It is a field like every other Supports* flag so an
+        // EngineTuningForm instance can still override it.
         public bool SupportsReasoningStrength
         {
             get
@@ -539,11 +543,10 @@ namespace BasaltLauncher
             tuning.SupportsConversationCache = modelInfo != null && modelInfo.Valid;
             var effective = new Dictionary<string, object>(engine);
             foreach (var pair in model) effective[pair.Key] = pair.Value;
-            // Reasoning strength belongs to the engine build, not the model
-            // pack. Probe the installed engine once per exe, then read the
-            // saved values from the effective dict (model entry wins over the
-            // engine section), so a stale key never survives an engine
-            // downgrade silently.
+            // Reasoning strength knobs are MODEL_OPTIONS of the Python server,
+            // not engine binary flags, so the installed engine's --help never
+            // documents them. Read the saved values from the effective dict
+            // (model entry wins over the engine section).
             ReadReasoningStrength(tuning, root, effective);
             bool savedAuto;
             int savedTokens;
@@ -833,31 +836,32 @@ namespace BasaltLauncher
             return tuning;
         }
 
-        // Reasoning strength keys are engine-version capabilities: they only
-        // exist when the installed engine build documents them. Probing here
-        // keeps a stale key (e.g. after an engine downgrade) from being read
-        // back as an active setting. The values themselves come from the
-        // effective dict (model entry wins over the engine section), which
-        // the caller assembles right after this.
+        // Reasoning strength keys are MODEL_OPTIONS of the Python server's
+        // config schema. The values themselves come from the effective dict
+        // (model entry wins over the engine section), which the caller
+        // assembles right after this.
         internal static void ReadReasoningStrength(EngineTuning tuning, string root,
             Dictionary<string, object> effective)
         {
-            // Probe the engine's own --help once per exe. A failed probe must
-            // not hide a valid setting: when the help text cannot be read,
-            // fall back to the config schema (these keys are MODEL_OPTIONS in
-            // every documented build). The caller decides how to treat an
-            // unsupported engine; here we only parse values the schema allows.
-            bool helpAvailable = EngineCapabilities.SupportsFlag(root, "max-context");
-            tuning.SupportsReasoningEffort = EngineCapabilities.SupportsFlag(root,
-                "reasoning-effort") || !helpAvailable;
-            tuning.SupportsThinkingLoopTokens = EngineCapabilities.SupportsFlag(root,
-                "thinking-loop-tokens") || !helpAvailable;
-            tuning.SupportsThinkingMaxCodeblocks = EngineCapabilities.SupportsFlag(root,
-                "thinking-max-codeblocks") || !helpAvailable;
-            tuning.SupportsReasoningBudgetTokens = EngineCapabilities.SupportsFlag(root,
-                "reasoning-budget-tokens") || !helpAvailable;
-            tuning.SupportsAnswerRoom = EngineCapabilities.SupportsFlag(root,
-                "answer-room") || !helpAvailable;
+            // These knobs are served by the Python server (serve/config.py)
+            // and are NOT flags of the engine binary, so the engine's --help
+            // never documents them — even on a server build that fully
+            // supports them. The old probe treated their absence from --help
+            // as "unsupported": the installed engine lists --max-context (an
+            // engine flag), so helpAvailable stayed true, and since none of
+            // the five reasoning keys ever appear in --help, the whole card
+            // was hidden on every real install. The config schema is the
+            // authoritative source here: these keys exist in every documented
+            // build, so support is assumed and the card always shows. A
+            // positive engine --help entry can only confirm a knob; it can
+            // never contradict the schema. The values themselves come from
+            // the effective dict (model entry wins over the engine section).
+            bool schemaSupported = true;
+            tuning.SupportsReasoningEffort = schemaSupported;
+            tuning.SupportsThinkingLoopTokens = schemaSupported;
+            tuning.SupportsThinkingMaxCodeblocks = schemaSupported;
+            tuning.SupportsReasoningBudgetTokens = schemaSupported;
+            tuning.SupportsAnswerRoom = schemaSupported;
             if (tuning.SupportsReasoningEffort)
             {
                 object value;
@@ -1081,7 +1085,13 @@ namespace BasaltLauncher
             tuning.ConversationCacheDiskMib = 0;
             // Reasoning strength defaults: no effort key (template decides),
             // engine-default loop cap, no code-block cap, no budget, "auto"
-            // answer room. Support flags are probed by the caller.
+            // answer room. The knobs are config-schema keys served by the
+            // Python server, so the support flags default to true.
+            tuning.SupportsReasoningEffort = true;
+            tuning.SupportsThinkingLoopTokens = true;
+            tuning.SupportsThinkingMaxCodeblocks = true;
+            tuning.SupportsReasoningBudgetTokens = true;
+            tuning.SupportsAnswerRoom = true;
             tuning.ReasoningEffort = "";
             tuning.ThinkingLoopTokens = 256;
             tuning.ThinkingMaxCodeblocks = 0;
@@ -1176,66 +1186,43 @@ namespace BasaltLauncher
                 if (info != null && info.Valid && EngineCapabilities.SupportsFlag(root, "conversation-cache-min-free-mib"))
                     target.Set("conversation-cache-min-free-mib", ConversationMinFreeMib  >= 0 ? (object)ConversationMinFreeMib : null);
 
-                // Reasoning strength: each key is written when the installed
-                // engine accepts it, and dropped when the engine no longer
-                // supports it (an engine downgrade must not leave an unread
-                // setting behind). The --help probe distinguishes "confirmed
-                // absent" from "could not tell": a confirmed-absent flag drops
-                // the key, while a FAILED probe (the exe is missing or its
-                // help could not be read) falls back to the config schema and
-                // writes the current value, so a first-time save is never
-                // silently lost. helpAvailable is the same gate the reader
-                // (ReadReasoningStrength) uses, so write and read stay in
-                // lockstep.
-                bool helpAvailable = EngineCapabilities.SupportsFlag(root, "max-context");
+                // Reasoning strength: the config schema is authoritative —
+                // these keys are MODEL_OPTIONS in every documented build and
+                // are served by the Python server, so the engine binary's
+                // --help never lists them. The old probe treated their
+                // absence from --help as "unsupported" and silently dropped
+                // every key on save, which is how a real install lost the
+                // whole card. Support is therefore assumed and the current
+                // value always written (empty = remove the key), so a first
+                // save is never silently lost. This mirrors the reader
+                // (ReadReasoningStrength), so write and read stay in lockstep.
+                if (!string.IsNullOrEmpty(ReasoningEffort) &&
+                    IsReasoningEffortChoice(ReasoningEffort))
+                    target.Set("reasoning-effort", (object)ReasoningEffort);
+                else
+                    target.Set("reasoning-effort", null);
 
-                if (!helpAvailable ||
-                    EngineCapabilities.SupportsFlag(root, "reasoning-effort"))
-                {
-                    if (!string.IsNullOrEmpty(ReasoningEffort) &&
-                        IsReasoningEffortChoice(ReasoningEffort))
-                        target.Set("reasoning-effort", (object)ReasoningEffort);
-                    else
-                        target.Set("reasoning-effort", null);
-                }
+                if (ThinkingLoopTokens >= 0)
+                    target.Set("thinking-loop-tokens",
+                        (object)Math.Max(0, Math.Min(65536, ThinkingLoopTokens)));
+                else
+                    target.Set("thinking-loop-tokens", null);
 
-                if (!helpAvailable ||
-                    EngineCapabilities.SupportsFlag(root, "thinking-loop-tokens"))
-                {
-                    if (ThinkingLoopTokens >= 0)
-                        target.Set("thinking-loop-tokens",
-                            (object)Math.Max(0, Math.Min(65536, ThinkingLoopTokens)));
-                    else
-                        target.Set("thinking-loop-tokens", null);
-                }
+                if (ThinkingMaxCodeblocks > 0)
+                    target.Set("thinking-max-codeblocks",
+                        (object)Math.Max(0, Math.Min(4096, ThinkingMaxCodeblocks)));
+                else
+                    target.Set("thinking-max-codeblocks", null);
 
-                if (!helpAvailable ||
-                    EngineCapabilities.SupportsFlag(root, "thinking-max-codeblocks"))
-                {
-                    if (ThinkingMaxCodeblocks > 0)
-                        target.Set("thinking-max-codeblocks",
-                            (object)Math.Max(0, Math.Min(4096, ThinkingMaxCodeblocks)));
-                    else
-                        target.Set("thinking-max-codeblocks", null);
-                }
+                if (ReasoningBudgetTokens >= 0)
+                    target.Set("reasoning-budget-tokens",
+                        (object)Math.Max(0, ReasoningBudgetTokens));
+                else
+                    target.Set("reasoning-budget-tokens", null);
 
-                if (!helpAvailable ||
-                    EngineCapabilities.SupportsFlag(root, "reasoning-budget-tokens"))
-                {
-                    if (ReasoningBudgetTokens >= 0)
-                        target.Set("reasoning-budget-tokens",
-                            (object)Math.Max(0, ReasoningBudgetTokens));
-                    else
-                        target.Set("reasoning-budget-tokens", null);
-                }
-
-                if (!helpAvailable ||
-                    EngineCapabilities.SupportsFlag(root, "answer-room"))
-                {
-                    string room = NormalizeAnswerRoom(AnswerRoom);
-                    if (room.Length > 0) target.Set("answer-room", (object)room);
-                    else target.Set("answer-room", null);
-                }
+                string room = NormalizeAnswerRoom(AnswerRoom);
+                if (room.Length > 0) target.Set("answer-room", (object)room);
+                else target.Set("answer-room", null);
 
                 string modelKv = precision;
                 if (known && !BasaltModelInspector.SupportsKv(info, modelKv))
@@ -2515,9 +2502,9 @@ namespace BasaltLauncher
                 154, 249, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
 
             UpdateKvResidentUi();
-            // The reasoning-strength card only exists when the installed
-            // engine documents at least one thinking knob; everything below
-            // shifts down to make room for it.
+            // The reasoning-strength knobs are config-schema keys served by
+            // the Python server, so the card always exists; everything below
+            // is laid out to make room for it.
             bool reasoning = tuning.SupportsReasoningStrength;
             int footerTop = reasoning ? 560 : 464;
             BuildReasoningCard(reasoning, footerTop - 96);

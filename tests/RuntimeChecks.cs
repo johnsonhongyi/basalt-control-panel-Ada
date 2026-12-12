@@ -2568,12 +2568,14 @@ internal static class RuntimeChecks
         GpuInfo.LongContextMode = false;
     }
 
-    // Verifies the engine-version reasoning knobs (reasoning-effort,
-    // thinking-loop-tokens, thinking-max-codeblocks, reasoning-budget-tokens
-    // and answer-room) round-trip through Save/Load, that a failed engine
-    // --help probe never erases a saved setting, and that the quality preset
-    // raises the thinking knobs. A fake engine exe is used because the real
-    // --help probe is cached per executable, so we run our own copies.
+    // Verifies the reasoning knobs (reasoning-effort, thinking-loop-tokens,
+    // thinking-max-codeblocks, reasoning-budget-tokens and answer-room) round-
+    // trip through Save/Load, that the config schema stays authoritative even
+    // when the engine binary's --help does not list them (the real Basalt
+    // case: they are MODEL_OPTIONS served by the Python server, not engine
+    // flags), and that the quality preset raises the thinking knobs. A fake
+    // engine exe is used because the real --help probe is cached per
+    // executable, so we run our own copies.
     private static void ReasoningStrengthChecks(string root)
     {
         Directory.CreateDirectory(root);
@@ -2588,27 +2590,22 @@ internal static class RuntimeChecks
         File.WriteAllText(Path.Combine(env, "Scripts", "python.exe"), "");
         File.WriteAllText(Path.Combine(env, "pyvenv.cfg"), "fixture");
 
-        // A fake engine whose --help documents only --pool-workers: the
-        // reasoning knobs and --max-context are absent from the help text, so
-        // SupportsFlag is false but the failed-probe fallback still allows
-        // reading (ReadReasoningStrength uses !helpAvailable as its gate).
+        // A fake engine whose --help documents only --pool-workers: neither
+        // --max-context nor any reasoning knob is in the help text, so the
+        // probe "cannot tell" and the config schema stays authoritative.
         string engine = Path.Combine(root, "bin", "basalt.exe");
         Directory.CreateDirectory(Path.GetDirectoryName(engine));
         File.Copy(typeof(RuntimeChecks).Assembly.Location, engine);
         File.WriteAllText(engine + ".probe", Path.Combine(root, "missing"));
 
         var tuning = EngineTuning.Load(root, model, "reasoning");
-        // The fake engine's --help documents only --max-context (no reasoning
-        // lines), so SupportsFlag is false for every knob. ReadReasoningStrength
-        // must then fall back to the config schema (these keys are MODEL_OPTIONS
-        // in every documented build) and still read the saved values.
         Assert(!EngineCapabilities.SupportsFlag(root, "reasoning-effort") &&
             !EngineCapabilities.SupportsFlag(root, "thinking-loop-tokens"),
             "Fake engine's --help lacks the reasoning lines (probe-failure path)");
         Assert(tuning.SupportsReasoningEffort && tuning.SupportsThinkingLoopTokens &&
             tuning.SupportsThinkingMaxCodeblocks && tuning.SupportsReasoningBudgetTokens &&
             tuning.SupportsAnswerRoom,
-            "Reasoning knobs fall back to the config schema when --help cannot be read");
+            "Reasoning knobs stay available when --help cannot be read (schema authority)");
         Assert(tuning.SupportsReasoningStrength,
             "SupportsReasoningStrength is true when at least one knob is available");
 
@@ -2625,9 +2622,8 @@ internal static class RuntimeChecks
                 string.Join("; ", cardLayout.ToArray()));
         }
 
-        // Save a full set of reasoning values and read them back. With a
-        // failed probe (the fake engine's help cannot be read) the write
-        // falls back to the config schema, so the values must persist.
+        // Save a full set of reasoning values and read them back. The schema
+        // is authoritative, so the values must persist.
         tuning.ReasoningEffort = "high";
         tuning.ThinkingLoopTokens = 128;
         tuning.ThinkingMaxCodeblocks = 6;
@@ -2642,6 +2638,43 @@ internal static class RuntimeChecks
             reloaded.ThinkingMaxCodeblocks == 6 && reloaded.ReasoningBudgetTokens == 4096 &&
             reloaded.AnswerRoom == "auto",
             "Reasoning strength round-trips through Save/Load");
+
+        // The user's real case: the installed engine binary documents
+        // --max-context (an engine flag) but NONE of the reasoning knobs —
+        // they are server-side MODEL_OPTIONS, not engine flags, so the engine
+        // --help never lists them. Before the fix this made the panel hide the
+        // whole card because the probe treated the absence as "unsupported".
+        // The config schema is now authoritative: the knobs must remain
+        // available and round-trip on this engine too. The second root only
+        // needs a different exe path so the per-exe help cache stays distinct;
+        // the probe itself can fail (the reasoningless fixture's guard is not
+        // satisfied) because the knobs no longer depend on the probe at all.
+        string engineRoot = Path.Combine(root, "engine-docs-maxcontext");
+        Directory.CreateDirectory(engineRoot);
+        string engine2 = Path.Combine(engineRoot, "bin", "basalt.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(engine2));
+        File.Copy(typeof(RuntimeChecks).Assembly.Location, engine2);
+        File.WriteAllText(engine2 + ".probe", Path.Combine(engineRoot, "missing"));
+        File.WriteAllText(engine2 + ".reasoningless", "");
+        string model2 = Path.Combine(engineRoot, "models", "reasoning.basalt");
+        CreateModel(model2, "qwen4exp", 262144, true, true, true);
+        SetupWizardForm.EnsureConfigs(engineRoot, model2, "reasoning");
+        var tuning2 = EngineTuning.Load(engineRoot, model2, "reasoning");
+        Assert(tuning2.SupportsReasoningStrength,
+            "Reasoning card stays available when the engine --help omits the knobs");
+        tuning2.ReasoningEffort = "medium";
+        tuning2.ThinkingLoopTokens = 512;
+        tuning2.Save(engineRoot, model2, "reasoning");
+        var reloaded2 = EngineTuning.Load(engineRoot, model2, "reasoning");
+        Assert(string.Equals(reloaded2.ReasoningEffort, "medium",
+            StringComparison.OrdinalIgnoreCase) && reloaded2.ThinkingLoopTokens == 512,
+            "Reasoning strength round-trips on a schema-authoritative engine");
+
+        // The schema is authoritative on both engines, so the card survives a
+        // save/load cycle on the reasoningless engine too — this is the user's
+        // exact case (a real server-build install).
+        Assert(reloaded2.SupportsReasoningStrength,
+            "SupportsReasoningStrength survives a save/load cycle");
 
         // The quality preset raises effort to high and caps the thinking loop.
         using (var form = new EngineTuningForm(root, model, null, "reasoning"))
@@ -2805,6 +2838,16 @@ internal static class RuntimeChecks
             if (File.Exists(typeof(RuntimeChecks).Assembly.Location + ".legacy"))
             {
                 Console.WriteLine("  --model FILE");
+                return 0;
+            }
+            // A server-build engine: it documents --max-context (an engine
+            // flag) but none of the server-side reasoning knobs, because
+            // those are MODEL_OPTIONS served by the Python server, not engine
+            // flags. The control panel must keep the card available.
+            if (File.Exists(typeof(RuntimeChecks).Assembly.Location + ".reasoningless"))
+            {
+                Console.WriteLine("  --max-context N");
+                Console.WriteLine("  --pool-workers N");
                 return 0;
             }
             Console.WriteLine("  --pool-workers N");
