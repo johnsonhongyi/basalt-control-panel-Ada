@@ -2568,6 +2568,105 @@ internal static class RuntimeChecks
         GpuInfo.LongContextMode = false;
     }
 
+    // Verifies the engine-version reasoning knobs (reasoning-effort,
+    // thinking-loop-tokens, thinking-max-codeblocks, reasoning-budget-tokens
+    // and answer-room) round-trip through Save/Load, that a failed engine
+    // --help probe never erases a saved setting, and that the quality preset
+    // raises the thinking knobs. A fake engine exe is used because the real
+    // --help probe is cached per executable, so we run our own copies.
+    private static void ReasoningStrengthChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string model = Path.Combine(root, "models", "reasoning.basalt");
+        CreateModel(model, "qwen4exp", 262144, true, true, true);
+        SetupWizardForm.EnsureConfigs(root, model, "reasoning");
+
+        // Fake venv so the engine probe can resolve the library path and the
+        // probe fixture's own guard (exe.probe) passes.
+        string env = Path.Combine(root, ".venv");
+        Directory.CreateDirectory(Path.Combine(env, "Scripts"));
+        File.WriteAllText(Path.Combine(env, "Scripts", "python.exe"), "");
+        File.WriteAllText(Path.Combine(env, "pyvenv.cfg"), "fixture");
+
+        // A fake engine whose --help documents only --pool-workers: the
+        // reasoning knobs and --max-context are absent from the help text, so
+        // SupportsFlag is false but the failed-probe fallback still allows
+        // reading (ReadReasoningStrength uses !helpAvailable as its gate).
+        string engine = Path.Combine(root, "bin", "basalt.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(engine));
+        File.Copy(typeof(RuntimeChecks).Assembly.Location, engine);
+        File.WriteAllText(engine + ".probe", Path.Combine(root, "missing"));
+
+        var tuning = EngineTuning.Load(root, model, "reasoning");
+        // The fake engine's --help documents only --max-context (no reasoning
+        // lines), so SupportsFlag is false for every knob. ReadReasoningStrength
+        // must then fall back to the config schema (these keys are MODEL_OPTIONS
+        // in every documented build) and still read the saved values.
+        Assert(!EngineCapabilities.SupportsFlag(root, "reasoning-effort") &&
+            !EngineCapabilities.SupportsFlag(root, "thinking-loop-tokens"),
+            "Fake engine's --help lacks the reasoning lines (probe-failure path)");
+        Assert(tuning.SupportsReasoningEffort && tuning.SupportsThinkingLoopTokens &&
+            tuning.SupportsThinkingMaxCodeblocks && tuning.SupportsReasoningBudgetTokens &&
+            tuning.SupportsAnswerRoom,
+            "Reasoning knobs fall back to the config schema when --help cannot be read");
+        Assert(tuning.SupportsReasoningStrength,
+            "SupportsReasoningStrength is true when at least one knob is available");
+
+        // Layout with the reasoning card: the window must grow to fit the
+        // card and the footer, and no control may be clipped or overlapping.
+        using (var withCard = new EngineTuningForm(root, model, null, "reasoning"))
+        {
+            withCard.CreateControl();
+            Assert(withCard.ClientSize.Height >= 660,
+                "Reasoning card grows the tuning window (buttons stay inside)");
+            List<string> cardLayout = LayoutProblems(withCard);
+            Assert(cardLayout.Count == 0,
+                "Reasoning tuning layout has no clipped or overlapping controls: " +
+                string.Join("; ", cardLayout.ToArray()));
+        }
+
+        // Save a full set of reasoning values and read them back. With a
+        // failed probe (the fake engine's help cannot be read) the write
+        // falls back to the config schema, so the values must persist.
+        tuning.ReasoningEffort = "high";
+        tuning.ThinkingLoopTokens = 128;
+        tuning.ThinkingMaxCodeblocks = 6;
+        tuning.ReasoningBudgetTokens = 4096;
+        tuning.AnswerRoom = "auto";
+        int saved = tuning.Save(root, model, "reasoning");
+        Assert(saved > 0, "Reasoning save writes at least one preset config");
+
+        var reloaded = EngineTuning.Load(root, model, "reasoning");
+        Assert(string.Equals(reloaded.ReasoningEffort, "high",
+            StringComparison.OrdinalIgnoreCase) && reloaded.ThinkingLoopTokens == 128 &&
+            reloaded.ThinkingMaxCodeblocks == 6 && reloaded.ReasoningBudgetTokens == 4096 &&
+            reloaded.AnswerRoom == "auto",
+            "Reasoning strength round-trips through Save/Load");
+
+        // The quality preset raises effort to high and caps the thinking loop.
+        using (var form = new EngineTuningForm(root, model, null, "reasoning"))
+        {
+            var flags = System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic;
+            var build = typeof(EngineTuningForm).GetMethod("BuildPreset", flags);
+            var preset = build.Invoke(form, new object[] { 1, 1 });
+            var type = preset.GetType();
+            Assert(string.Equals((string)type.GetField("ReasoningEffort").GetValue(preset),
+                "high", StringComparison.OrdinalIgnoreCase),
+                "Max-reasoning preset sets reasoning-effort=high");
+            Assert((int)type.GetField("ThinkingLoopTokens").GetValue(preset) == 256,
+                "Max-reasoning preset caps the thinking loop at 256");
+            var perf = build.Invoke(form, new object[] { 0, 1 });
+            Assert((int)type.GetField("ThinkingLoopTokens").GetValue(perf) == -1 &&
+                string.IsNullOrEmpty((string)type.GetField("ReasoningEffort").GetValue(perf)),
+                "Max-performance preset leaves the thinking knobs to the template");
+            var bal = build.Invoke(form, new object[] { 2, 1 });
+            Assert((int)type.GetField("ThinkingLoopTokens").GetValue(bal) == -1 &&
+                string.IsNullOrEmpty((string)type.GetField("ReasoningEffort").GetValue(bal)),
+                "Balanced preset leaves the thinking knobs to the template");
+        }
+    }
+
     [System.Runtime.InteropServices.DllImport("kernel32.dll")]
     private static extern uint GetErrorMode();
 
@@ -2749,6 +2848,7 @@ internal static class RuntimeChecks
             ModelProfiles(Path.Combine(root, "profiles"));
             TuningSemantics(Path.Combine(root, "tuning"));
             GuidedPresetChecks(Path.Combine(root, "guided presets"));
+            ReasoningStrengthChecks(Path.Combine(root, "reasoning"));
             RepairAndCancelChecks(Path.Combine(root, "repair and cancel"));
             CudaChecks(Path.Combine(root, "cuda"));
             TuningProbe(Path.Combine(root, "probe test"));

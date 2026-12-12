@@ -12,10 +12,27 @@ try {
         & $exe @args
         exit $LASTEXITCODE
     }
-    $log = Join-Path ([IO.Path]::GetTempPath()) 'basalt-check-last.log'
-    & $exe *> $log
-    Get-Content -LiteralPath $log
-    if ($LASTEXITCODE -ne 0) { throw 'Runtime checks failed' }
+    # Capture stdout+stderr through a .NET Process so a non-zero exit or a
+    # crash stack trace never gets swallowed by PowerShell's NativeCommandError
+    # wrapper, and the log file is not held open between runs.
+    $log = Join-Path ([IO.Path]::GetTempPath()) ('basalt-check-' + [guid]::NewGuid().ToString('N') + '.log')
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $stdout = $outTask.Result
+    $stderr = $errTask.Result
+    $proc.WaitForExit()
+    Set-Content -LiteralPath $log -Value ($stdout + "`n=== STDERR ===`n" + $stderr) -Encoding utf8
+    [Console]::Out.WriteLine($stdout)
+    if ($stderr) { [Console]::Out.WriteLine('=== STDERR ==='); [Console]::Out.WriteLine($stderr) }
+    [Console]::Out.WriteLine("RUN_EXIT=$($proc.ExitCode)")
+    if ($proc.ExitCode -ne 0) { throw 'Runtime checks failed' }
 } finally {
     if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe }
 }

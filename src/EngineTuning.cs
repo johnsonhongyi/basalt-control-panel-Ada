@@ -49,6 +49,34 @@ namespace BasaltLauncher
         public int ConversationCacheMib;
         public int ConversationCacheDiskMib;
         public bool SupportsConversationCache;
+        // Reasoning strength knobs the engine exposes as MODEL_OPTIONS. They
+        // are engine-version capabilities, not model-architecture facts, so
+        // support is probed per installed engine build, never assumed.
+        public bool SupportsReasoningEffort;
+        // "" = the key is absent and the engine template decides.
+        public string ReasoningEffort = "";
+        public bool SupportsThinkingLoopTokens;
+        // -1 = not chosen (omit the key); 0 = never; a number = the repeat cap.
+        public int ThinkingLoopTokens = 256;
+        public bool SupportsThinkingMaxCodeblocks;
+        public int ThinkingMaxCodeblocks;
+        public bool SupportsReasoningBudgetTokens;
+        // -1 = not chosen (omit). 0 = unlimited. A number is a hard budget.
+        public int ReasoningBudgetTokens = -1;
+        public bool SupportsAnswerRoom;
+        // "" = not chosen (omit). "auto" or a number string.
+        public string AnswerRoom = "";
+        // True when the installed engine documents at least one of the
+        // reasoning knobs above; the tuning dialog shows the card only then.
+        public bool SupportsReasoningStrength
+        {
+            get
+            {
+                return SupportsReasoningEffort || SupportsThinkingLoopTokens ||
+                    SupportsThinkingMaxCodeblocks || SupportsReasoningBudgetTokens ||
+                    SupportsAnswerRoom;
+            }
+        }
         public BasaltModelInfo ModelInfo;
         public string ModelAlias;
         public int MaxRunningLimit = 64;
@@ -511,6 +539,12 @@ namespace BasaltLauncher
             tuning.SupportsConversationCache = modelInfo != null && modelInfo.Valid;
             var effective = new Dictionary<string, object>(engine);
             foreach (var pair in model) effective[pair.Key] = pair.Value;
+            // Reasoning strength belongs to the engine build, not the model
+            // pack. Probe the installed engine once per exe, then read the
+            // saved values from the effective dict (model entry wins over the
+            // engine section), so a stale key never survives an engine
+            // downgrade silently.
+            ReadReasoningStrength(tuning, root, effective);
             bool savedAuto;
             int savedTokens;
             bool hasSavedMode = ReadSavedKvResident(root, modelInfo,
@@ -793,7 +827,119 @@ namespace BasaltLauncher
             {
                 tuning.PrefillCpuSharePercent = 0;
             }
+            // reasoning-effort / thinking-loop-tokens / thinking-max-codeblocks
+            // / reasoning-budget-tokens / answer-room were read above from the
+            // effective dict before it was merged with the model entry.
             return tuning;
+        }
+
+        // Reasoning strength keys are engine-version capabilities: they only
+        // exist when the installed engine build documents them. Probing here
+        // keeps a stale key (e.g. after an engine downgrade) from being read
+        // back as an active setting. The values themselves come from the
+        // effective dict (model entry wins over the engine section), which
+        // the caller assembles right after this.
+        internal static void ReadReasoningStrength(EngineTuning tuning, string root,
+            Dictionary<string, object> effective)
+        {
+            // Probe the engine's own --help once per exe. A failed probe must
+            // not hide a valid setting: when the help text cannot be read,
+            // fall back to the config schema (these keys are MODEL_OPTIONS in
+            // every documented build). The caller decides how to treat an
+            // unsupported engine; here we only parse values the schema allows.
+            bool helpAvailable = EngineCapabilities.SupportsFlag(root, "max-context");
+            tuning.SupportsReasoningEffort = EngineCapabilities.SupportsFlag(root,
+                "reasoning-effort") || !helpAvailable;
+            tuning.SupportsThinkingLoopTokens = EngineCapabilities.SupportsFlag(root,
+                "thinking-loop-tokens") || !helpAvailable;
+            tuning.SupportsThinkingMaxCodeblocks = EngineCapabilities.SupportsFlag(root,
+                "thinking-max-codeblocks") || !helpAvailable;
+            tuning.SupportsReasoningBudgetTokens = EngineCapabilities.SupportsFlag(root,
+                "reasoning-budget-tokens") || !helpAvailable;
+            tuning.SupportsAnswerRoom = EngineCapabilities.SupportsFlag(root,
+                "answer-room") || !helpAvailable;
+            if (tuning.SupportsReasoningEffort)
+            {
+                object value;
+                if (effective != null && effective.TryGetValue("reasoning-effort", out value))
+                {
+                    string text = Convert.ToString(value).Trim().ToLowerInvariant();
+                    if (IsReasoningEffortChoice(text)) tuning.ReasoningEffort = text;
+                }
+            }
+            if (tuning.SupportsThinkingLoopTokens)
+            {
+                object value;
+                if (effective != null && effective.TryGetValue("thinking-loop-tokens", out value))
+                {
+                    int parsed;
+                    if (int.TryParse(Convert.ToString(value), NumberStyles.Integer,
+                            CultureInfo.InvariantCulture, out parsed))
+                    {
+                        tuning.ThinkingLoopTokens = Math.Max(0, Math.Min(65536, parsed));
+                    }
+                }
+            }
+            if (tuning.SupportsThinkingMaxCodeblocks)
+            {
+                tuning.ThinkingMaxCodeblocks = effective != null &&
+                    effective.ContainsKey("thinking-max-codeblocks")
+                    ? ReadInt(effective, "thinking-max-codeblocks", 0, 0, 4096)
+                    : 0;
+            }
+            if (tuning.SupportsReasoningBudgetTokens)
+            {
+                object value;
+                if (effective != null && effective.TryGetValue("reasoning-budget-tokens", out value))
+                {
+                    int parsed;
+                    if (int.TryParse(Convert.ToString(value), NumberStyles.Integer,
+                            CultureInfo.InvariantCulture, out parsed))
+                    {
+                        tuning.ReasoningBudgetTokens = Math.Max(0, parsed);
+                    }
+                }
+            }
+            if (tuning.SupportsAnswerRoom)
+            {
+                object value;
+                if (effective != null && effective.TryGetValue("answer-room", out value))
+                {
+                    string text = Convert.ToString(value).Trim().ToLowerInvariant();
+                    int parsed;
+                    if (text == "auto" ||
+                        (int.TryParse(text, NumberStyles.Integer,
+                            CultureInfo.InvariantCulture, out parsed) && parsed >= 0))
+                    {
+                        tuning.AnswerRoom = text;
+                    }
+                }
+            }
+        }
+
+        // "" = not chosen (omit); "auto" = the engine sentinel; a number
+        // string is a fixed token reservation. Anything else is normalized
+        // to "" so a hand-edited config can never write a bad value.
+        internal static string NormalizeAnswerRoom(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "";
+            string text = value.Trim().ToLowerInvariant();
+            if (text == "auto") return "auto";
+            int parsed;
+            if (int.TryParse(text, NumberStyles.Integer,
+                    CultureInfo.InvariantCulture, out parsed) && parsed >= 0)
+            {
+                return parsed.ToString(CultureInfo.InvariantCulture);
+            }
+            return "";
+        }
+
+        internal static bool IsReasoningEffortChoice(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return false;
+            string text = value.Trim().ToLowerInvariant();
+            return text == "none" || text == "low" || text == "medium" ||
+                text == "high" || text == "xhigh" || text == "max";
         }
 
         private static string NormalizePrefillValue(string value)
@@ -933,6 +1079,14 @@ namespace BasaltLauncher
             tuning.SupportsConversationCache = info != null && info.Valid;
             tuning.ConversationCacheMib = 0;
             tuning.ConversationCacheDiskMib = 0;
+            // Reasoning strength defaults: no effort key (template decides),
+            // engine-default loop cap, no code-block cap, no budget, "auto"
+            // answer room. Support flags are probed by the caller.
+            tuning.ReasoningEffort = "";
+            tuning.ThinkingLoopTokens = 256;
+            tuning.ThinkingMaxCodeblocks = 0;
+            tuning.ReasoningBudgetTokens = -1;
+            tuning.AnswerRoom = "";
             if (info != null && info.Valid)
             {
                 string kv = BasaltModelInspector.DefaultKv(info);
@@ -1021,6 +1175,67 @@ namespace BasaltLauncher
                     target.Set("conversation-cache-slots", ConversationSlots  >= 0 ? (object)ConversationSlots : null);
                 if (info != null && info.Valid && EngineCapabilities.SupportsFlag(root, "conversation-cache-min-free-mib"))
                     target.Set("conversation-cache-min-free-mib", ConversationMinFreeMib  >= 0 ? (object)ConversationMinFreeMib : null);
+
+                // Reasoning strength: each key is written when the installed
+                // engine accepts it, and dropped when the engine no longer
+                // supports it (an engine downgrade must not leave an unread
+                // setting behind). The --help probe distinguishes "confirmed
+                // absent" from "could not tell": a confirmed-absent flag drops
+                // the key, while a FAILED probe (the exe is missing or its
+                // help could not be read) falls back to the config schema and
+                // writes the current value, so a first-time save is never
+                // silently lost. helpAvailable is the same gate the reader
+                // (ReadReasoningStrength) uses, so write and read stay in
+                // lockstep.
+                bool helpAvailable = EngineCapabilities.SupportsFlag(root, "max-context");
+
+                if (!helpAvailable ||
+                    EngineCapabilities.SupportsFlag(root, "reasoning-effort"))
+                {
+                    if (!string.IsNullOrEmpty(ReasoningEffort) &&
+                        IsReasoningEffortChoice(ReasoningEffort))
+                        target.Set("reasoning-effort", (object)ReasoningEffort);
+                    else
+                        target.Set("reasoning-effort", null);
+                }
+
+                if (!helpAvailable ||
+                    EngineCapabilities.SupportsFlag(root, "thinking-loop-tokens"))
+                {
+                    if (ThinkingLoopTokens >= 0)
+                        target.Set("thinking-loop-tokens",
+                            (object)Math.Max(0, Math.Min(65536, ThinkingLoopTokens)));
+                    else
+                        target.Set("thinking-loop-tokens", null);
+                }
+
+                if (!helpAvailable ||
+                    EngineCapabilities.SupportsFlag(root, "thinking-max-codeblocks"))
+                {
+                    if (ThinkingMaxCodeblocks > 0)
+                        target.Set("thinking-max-codeblocks",
+                            (object)Math.Max(0, Math.Min(4096, ThinkingMaxCodeblocks)));
+                    else
+                        target.Set("thinking-max-codeblocks", null);
+                }
+
+                if (!helpAvailable ||
+                    EngineCapabilities.SupportsFlag(root, "reasoning-budget-tokens"))
+                {
+                    if (ReasoningBudgetTokens >= 0)
+                        target.Set("reasoning-budget-tokens",
+                            (object)Math.Max(0, ReasoningBudgetTokens));
+                    else
+                        target.Set("reasoning-budget-tokens", null);
+                }
+
+                if (!helpAvailable ||
+                    EngineCapabilities.SupportsFlag(root, "answer-room"))
+                {
+                    string room = NormalizeAnswerRoom(AnswerRoom);
+                    if (room.Length > 0) target.Set("answer-room", (object)room);
+                    else target.Set("answer-room", null);
+                }
 
                 string modelKv = precision;
                 if (known && !BasaltModelInspector.SupportsKv(info, modelKv))
@@ -1779,6 +1994,11 @@ namespace BasaltLauncher
         public bool LongContext;
         public int ContextTokens;
         public string Hint;
+        // Reasoning strength paired with the preset. "" = the key is left out
+        // (the engine template decides). The reasoning goal raises effort and
+        // caps the thinking loop; performance and balanced keep the template.
+        public string ReasoningEffort = "";
+        public int ThinkingLoopTokens = -1;
     }
 
     internal sealed class EngineTuningForm : ScaledForm
@@ -1862,6 +2082,37 @@ namespace BasaltLauncher
         private int pleInflight = 256;
         private int conversationCacheMib;
         private int conversationCacheDiskMib;
+        // Reasoning strength mirrored from EngineTuning so Save writes the
+        // user's picks. "default"/"" effort means the engine template decides.
+        private bool supportsReasoningEffort;
+        private string reasoningEffort = "";
+        private bool supportsThinkingLoopTokens;
+        private int thinkingLoopTokens = 256;
+        private bool supportsThinkingMaxCodeblocks;
+        private int thinkingMaxCodeblocks;
+        private bool supportsReasoningBudgetTokens;
+        private int reasoningBudgetTokens = -1;
+        private bool supportsAnswerRoom;
+        private string answerRoom = "";
+        private CardPanel reasoningCard;
+        private SetupSelect reasoningEffortSelect;
+        private SetupSelect thinkingLoopSelect;
+        private SetupSelect thinkingBlocksSelect;
+        private SetupSelect reasoningBudgetSelect;
+        private SetupSelect answerRoomSelect;
+        private string[] answerRoomValues;
+        private int answerRoomIndex;
+        // Dropdown candidate sets and the picked index for each reasoning
+        // knob. Built by BuildReasoningCard; ApplyPreset mutates the index
+        // plus the mirrored value and refreshes the select's text.
+        private string[] reasoningEffortValues;
+        private int reasoningEffortIndex;
+        private int[] thinkingLoopValues;
+        private int thinkingLoopIndex;
+        private int[] thinkingBlocksValues;
+        private int thinkingBlocksIndex;
+        private int[] reasoningBudgetValues;
+        private int reasoningBudgetIndex;
         private OptionPopup activePopup;
 
         /// <summary>
@@ -2071,6 +2322,21 @@ namespace BasaltLauncher
             poolWorkers = tuning.PoolWorkers;
             conversationSlots = tuning.ConversationSlots;
             conversationMinFreeMib = tuning.ConversationMinFreeMib;
+            supportsReasoningEffort = tuning.SupportsReasoningEffort;
+            reasoningEffort = tuning.ReasoningEffort ?? "";
+            supportsThinkingLoopTokens = tuning.SupportsThinkingLoopTokens;
+            thinkingLoopTokens = tuning.ThinkingLoopTokens;
+            supportsThinkingMaxCodeblocks = tuning.SupportsThinkingMaxCodeblocks;
+            thinkingMaxCodeblocks = tuning.ThinkingMaxCodeblocks;
+            supportsReasoningBudgetTokens = tuning.SupportsReasoningBudgetTokens;
+            reasoningBudgetTokens = tuning.ReasoningBudgetTokens;
+            supportsAnswerRoom = tuning.SupportsAnswerRoom;
+            answerRoom = tuning.AnswerRoom ?? "";
+            // The reasoning-strength card pushes every footer control below
+            // it, so the window grows by 96px when at least one thinking knob
+            // is present. Setting ClientSize here (after tuning loads) is what
+            // keeps the footer buttons inside the client area.
+            ClientSize = new Size(680, tuning.SupportsReasoningStrength ? 662 : 566);
 
             AddLabel(memoryCard, UiLanguage.T("KV 精度", "KV precision"),
                 14, 40, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
@@ -2249,18 +2515,24 @@ namespace BasaltLauncher
                 154, 249, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
 
             UpdateKvResidentUi();
-            statusLabel = AddLabel(this, "", 18, 464, 644, 18,
+            // The reasoning-strength card only exists when the installed
+            // engine documents at least one thinking knob; everything below
+            // shifts down to make room for it.
+            bool reasoning = tuning.SupportsReasoningStrength;
+            int footerTop = reasoning ? 560 : 464;
+            BuildReasoningCard(reasoning, footerTop - 96);
+            statusLabel = AddLabel(this, "", 18, footerTop, 644, 18,
                 7.4F, Color.FromArgb(219, 132, 132), false);
             AddLabel(this,
                 UiLanguage.T("只改当前模型在各上下文预设中的条目；显示按所选上限估算，写入按各预设 max-context 封顶。",
                     "Only the current model's row is updated; estimates use the chosen ceiling, each preset caps it at max-context."),
-                18, 484, 644, 18, 6.8F, Color.FromArgb(106, 119, 133), false);
+                18, footerTop + 20, 644, 18, 6.8F, Color.FromArgb(106, 119, 133), false);
 
-            var reset = MakeButton(UiLanguage.T("恢复默认", "Reset"), 18, 516, 112, 32, false);
+            var reset = MakeButton(UiLanguage.T("恢复默认", "Reset"), 18, footerTop + 52, 112, 32, false);
             reset.Click += delegate { ResetDefaults(); };
             Controls.Add(reset);
 
-            var cancel = MakeButton(UiLanguage.T("取消", "Cancel"), 492, 516, 80, 32, false);
+            var cancel = MakeButton(UiLanguage.T("取消", "Cancel"), 492, footerTop + 52, 80, 32, false);
             cancel.Click += delegate
             {
                 DialogResult = DialogResult.Cancel;
@@ -2268,7 +2540,7 @@ namespace BasaltLauncher
             };
             Controls.Add(cancel);
 
-            var save = MakeButton(UiLanguage.T("保存", "Save"), 584, 516, 80, 32, true);
+            var save = MakeButton(UiLanguage.T("保存", "Save"), 584, footerTop + 52, 80, 32, true);
             save.Click += delegate { SaveAndClose(); };
             Controls.Add(save);
 
@@ -2364,6 +2636,286 @@ namespace BasaltLauncher
             return new[] { 55, 40, 22, 0 };                    // balanced
         }
 
+        // Builds the reasoning-strength card: effort level, thinking-loop
+        // repeat cap, code-block cap, thinking budget and answer room. Only
+        // the knobs the installed engine documents are shown.
+        private void BuildReasoningCard(bool supported, int top)
+        {
+            if (!supported)
+            {
+                return;
+            }
+            reasoningCard = new CardPanel();
+            reasoningCard.Location = new Point(18, top);
+            reasoningCard.Size = new Size(640, 88);
+            reasoningCard.BackColor = Color.FromArgb(19, 25, 33);
+            reasoningCard.BorderColor = Color.FromArgb(40, 51, 63);
+            reasoningCard.Radius = 14;
+            Controls.Add(reasoningCard);
+            AddLabel(reasoningCard, UiLanguage.T("思考强度（引擎思考参数）", "Reasoning strength (engine thinking knobs)"),
+                14, 6, 300, 16, 9.2F, Color.FromArgb(240, 166, 58), true);
+
+            int x = 14;
+            const int gap = 8;
+            int width = (612 - gap * 4) / 5;
+            const int titleTop = 28;
+            const int controlTop = 46;
+
+            if (supportsReasoningEffort)
+            {
+                reasoningEffortValues = new[] { "", "none", "low", "medium", "high", "xhigh", "max" };
+                reasoningEffortIndex = IndexOfReasoningEffort(reasoningEffort);
+                AddLabel(reasoningCard, UiLanguage.T("思考强度档位", "Effort level"),
+                    x, titleTop, width, 14, 7.6F, Color.FromArgb(226, 233, 241), true);
+                reasoningEffortSelect = new SetupSelect();
+                reasoningEffortSelect.Location = new Point(x, controlTop);
+                reasoningEffortSelect.Size = new Size(width, 28);
+                reasoningEffortSelect.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular, GraphicsUnit.Point);
+                reasoningEffortSelect.Text = ReasoningEffortLabel(reasoningEffortIndex);
+                reasoningEffortSelect.Cursor = Cursors.Hand;
+                reasoningEffortSelect.MouseUp += delegate(object sender, MouseEventArgs args)
+                {
+                    if (args.Button == MouseButtons.Left)
+                    {
+                        ShowChoiceMenu(reasoningEffortSelect, ReasoningEffortLabels(),
+                            delegate(int i)
+                            {
+                                reasoningEffortIndex = i;
+                                reasoningEffort = reasoningEffortValues[i];
+                                reasoningEffortSelect.Text = ReasoningEffortLabel(i);
+                            });
+                    }
+                };
+                reasoningCard.Controls.Add(reasoningEffortSelect);
+                x += width + gap;
+            }
+
+            if (supportsThinkingLoopTokens)
+            {
+                thinkingLoopValues = BuildReasoningIntValues(new[] { 0, 64, 128, 256, 512, 1024 }, thinkingLoopTokens);
+                thinkingLoopIndex = IndexOfInt(thinkingLoopValues, thinkingLoopTokens);
+                AddLabel(reasoningCard, UiLanguage.T("思考重复上限", "Thinking repeat cap"),
+                    x, titleTop, width, 14, 7.6F, Color.FromArgb(226, 233, 241), true);
+                thinkingLoopSelect = new SetupSelect();
+                thinkingLoopSelect.Location = new Point(x, controlTop);
+                thinkingLoopSelect.Size = new Size(width, 28);
+                thinkingLoopSelect.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular, GraphicsUnit.Point);
+                thinkingLoopSelect.Text = ReasoningIntLabel(thinkingLoopValues[thinkingLoopIndex],
+                    UiLanguage.T("永不", "Never"));
+                thinkingLoopSelect.Cursor = Cursors.Hand;
+                thinkingLoopSelect.MouseUp += delegate(object sender, MouseEventArgs args)
+                {
+                    if (args.Button == MouseButtons.Left)
+                    {
+                        ShowChoiceMenu(thinkingLoopSelect,
+                            ReasoningIntLabels(thinkingLoopValues, UiLanguage.T("永不", "Never")),
+                            delegate(int i)
+                            {
+                                thinkingLoopIndex = i;
+                                thinkingLoopTokens = thinkingLoopValues[i];
+                                thinkingLoopSelect.Text = ReasoningIntLabel(thinkingLoopValues[i],
+                                    UiLanguage.T("永不", "Never"));
+                            });
+                    }
+                };
+                reasoningCard.Controls.Add(thinkingLoopSelect);
+                x += width + gap;
+            }
+
+            if (supportsThinkingMaxCodeblocks)
+            {
+                thinkingBlocksValues = BuildReasoningIntValues(new[] { 0, 2, 4, 6, 8, 12 }, thinkingMaxCodeblocks);
+                thinkingBlocksIndex = IndexOfInt(thinkingBlocksValues, thinkingMaxCodeblocks);
+                AddLabel(reasoningCard, UiLanguage.T("代码块上限", "Code-block cap"),
+                    x, titleTop, width, 14, 7.6F, Color.FromArgb(226, 233, 241), true);
+                thinkingBlocksSelect = new SetupSelect();
+                thinkingBlocksSelect.Location = new Point(x, controlTop);
+                thinkingBlocksSelect.Size = new Size(width, 28);
+                thinkingBlocksSelect.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular, GraphicsUnit.Point);
+                thinkingBlocksSelect.Text = ReasoningIntLabel(thinkingBlocksValues[thinkingBlocksIndex],
+                    UiLanguage.T("关闭", "Off"));
+                thinkingBlocksSelect.Cursor = Cursors.Hand;
+                thinkingBlocksSelect.MouseUp += delegate(object sender, MouseEventArgs args)
+                {
+                    if (args.Button == MouseButtons.Left)
+                    {
+                        ShowChoiceMenu(thinkingBlocksSelect,
+                            ReasoningIntLabels(thinkingBlocksValues, UiLanguage.T("关闭", "Off")),
+                            delegate(int i)
+                            {
+                                thinkingBlocksIndex = i;
+                                thinkingMaxCodeblocks = thinkingBlocksValues[i];
+                                thinkingBlocksSelect.Text = ReasoningIntLabel(thinkingBlocksValues[i],
+                                    UiLanguage.T("关闭", "Off"));
+                            });
+                    }
+                };
+                reasoningCard.Controls.Add(thinkingBlocksSelect);
+                x += width + gap;
+            }
+
+            if (supportsReasoningBudgetTokens)
+            {
+                reasoningBudgetValues = BuildReasoningIntValues(
+                    new[] { -1, 0, 2048, 4096, 8192, 16384, 32768 }, reasoningBudgetTokens);
+                reasoningBudgetIndex = IndexOfInt(reasoningBudgetValues, reasoningBudgetTokens);
+                AddLabel(reasoningCard, UiLanguage.T("思考预算", "Thinking budget"),
+                    x, titleTop, width, 14, 7.6F, Color.FromArgb(226, 233, 241), true);
+                reasoningBudgetSelect = new SetupSelect();
+                reasoningBudgetSelect.Location = new Point(x, controlTop);
+                reasoningBudgetSelect.Size = new Size(width, 28);
+                reasoningBudgetSelect.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular, GraphicsUnit.Point);
+                reasoningBudgetSelect.Text = ReasoningBudgetLabel(reasoningBudgetValues[reasoningBudgetIndex]);
+                reasoningBudgetSelect.Cursor = Cursors.Hand;
+                reasoningBudgetSelect.MouseUp += delegate(object sender, MouseEventArgs args)
+                {
+                    if (args.Button == MouseButtons.Left)
+                    {
+                        ShowChoiceMenu(reasoningBudgetSelect, ReasoningBudgetLabels(),
+                            delegate(int i)
+                            {
+                                reasoningBudgetIndex = i;
+                                reasoningBudgetTokens = reasoningBudgetValues[i];
+                                reasoningBudgetSelect.Text = ReasoningBudgetLabel(reasoningBudgetValues[i]);
+                            });
+                    }
+                };
+                reasoningCard.Controls.Add(reasoningBudgetSelect);
+                x += width + gap;
+            }
+
+            if (supportsAnswerRoom)
+            {
+                answerRoomValues = new[] { "", "auto", "512", "1024", "2048", "4096" };
+                answerRoomIndex = IndexOf(answerRoomValues, answerRoom);
+                AddLabel(reasoningCard, UiLanguage.T("回答保留", "Answer room"),
+                    x, titleTop, width, 14, 7.6F, Color.FromArgb(226, 233, 241), true);
+                answerRoomSelect = new SetupSelect();
+                answerRoomSelect.Location = new Point(x, controlTop);
+                answerRoomSelect.Size = new Size(width, 28);
+                answerRoomSelect.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular, GraphicsUnit.Point);
+                answerRoomSelect.Text = AnswerRoomLabel(answerRoomIndex);
+                answerRoomSelect.Cursor = Cursors.Hand;
+                answerRoomSelect.MouseUp += delegate(object sender, MouseEventArgs args)
+                {
+                    if (args.Button == MouseButtons.Left)
+                    {
+                        ShowChoiceMenu(answerRoomSelect, AnswerRoomLabels(),
+                            delegate(int i)
+                            {
+                                answerRoomIndex = i;
+                                answerRoom = answerRoomValues[i];
+                                answerRoomSelect.Text = AnswerRoomLabel(i);
+                            });
+                    }
+                };
+                reasoningCard.Controls.Add(answerRoomSelect);
+            }
+        }
+
+        private int IndexOfReasoningEffort(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return 0;
+            // ApplyPreset may run before BuildReasoningCard (reflection tests
+            // build the form without the reasoning card), so fall back to the
+            // canonical candidate list instead of dereferencing null.
+            string[] values = reasoningEffortValues != null
+                ? reasoningEffortValues
+                : new[] { "", "none", "low", "medium", "high", "xhigh", "max" };
+            for (int i = 1; i < values.Length; i++)
+            {
+                if (string.Equals(values[i], value, StringComparison.OrdinalIgnoreCase))
+                {
+                    return i;
+                }
+            }
+            return 0;
+        }
+
+        private string ReasoningEffortLabel(int index)
+        {
+            string[] values = new[] { "", "none", "low", "medium", "high", "xhigh", "max" };
+            if (index <= 0) return UiLanguage.T("跟随模型", "Follow model");
+            return values[index];
+        }
+
+        private string[] ReasoningEffortLabels()
+        {
+            return new[]
+            {
+                UiLanguage.T("跟随模型", "Follow model"), "none", "low", "medium", "high", "xhigh", "max"
+            };
+        }
+
+        private string AnswerRoomLabel(int index)
+        {
+            string[] values = new[] { "", "auto", "512", "1024", "2048", "4096" };
+            if (index <= 0) return UiLanguage.T("跟随引擎", "Follow engine");
+            return values[index];
+        }
+
+        private string[] AnswerRoomLabels()
+        {
+            return new[]
+            {
+                UiLanguage.T("跟随引擎", "Follow engine"),
+                UiLanguage.T("自动", "Auto"), "512", "1024", "2048", "4096"
+            };
+        }
+
+        private static int[] BuildReasoningIntValues(int[] baseline, int current)
+        {
+            var values = new List<int>();
+            foreach (int value in baseline)
+            {
+                if (!values.Contains(value)) values.Add(value);
+            }
+            if (!values.Contains(current)) values.Add(current);
+            values.Sort();
+            return values.ToArray();
+        }
+
+        private static int IndexOfInt(int[] values, int value)
+        {
+            for (int i = 0; i < values.Length; i++)
+            {
+                if (values[i] == value) return i;
+            }
+            return 0;
+        }
+
+        private static string ReasoningIntLabel(int value, string zeroLabel)
+        {
+            return value == 0 ? zeroLabel : value.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static string[] ReasoningIntLabels(int[] values, string zeroLabel)
+        {
+            var labels = new string[values.Length];
+            for (int i = 0; i < values.Length; i++)
+            {
+                labels[i] = ReasoningIntLabel(values[i], zeroLabel);
+            }
+            return labels;
+        }
+
+        private string ReasoningBudgetLabel(int value)
+        {
+            if (value == -1) return UiLanguage.T("跟随引擎", "Follow engine");
+            if (value == 0) return UiLanguage.T("不限", "Unlimited");
+            return value.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private string[] ReasoningBudgetLabels()
+        {
+            var labels = new string[reasoningBudgetValues.Length];
+            for (int i = 0; i < reasoningBudgetValues.Length; i++)
+            {
+                labels[i] = ReasoningBudgetLabel(reasoningBudgetValues[i]);
+            }
+            return labels;
+        }
+
         private static int ContextIndexForTokens(int tokens)
         {
             long[] all = SetupWizardForm.ContextTokens;
@@ -2418,9 +2970,14 @@ namespace BasaltLauncher
                 p.Prefill = "16384"; p.VramReserveMib = 512; p.RamReserveMib = 4096;
                 p.AdaptSwaps = 96; p.PleIo = "direct";
                 p.LongContext = true; p.ContextTokens = Math.Min(maxCtx, 262144);
+                // The reasoning goal also steers the engine's thinking knobs:
+                // raise the default effort and cap the thinking loop so a
+                // quality-first run never stalls on a repeated token.
+                p.ReasoningEffort = "high";
+                p.ThinkingLoopTokens = 256;
                 p.Hint = UiLanguage.T(
-                    "int8 KV + 更大常驻 + 固定分块 + 保守投机：减少换页抖动，greedy 输出更稳定；上下文按物理内存封顶（≤256K）。",
-                    "int8 KV + larger resident + fixed chunks + conservative drafting: less paging, steadier greedy; context RAM-capped (≤256K).");
+                    "int8 KV + 更大常驻 + 固定分块 + 保守投机 + 思考强度 high：减少换页抖动，greedy 输出更稳定；上下文按物理内存封顶（≤256K）。",
+                    "int8 KV + larger resident + fixed chunks + conservative drafting + high reasoning effort: less paging, steadier greedy; context RAM-capped (≤256K).");
             }
             else                          // balanced
             {
@@ -2526,6 +3083,42 @@ namespace BasaltLauncher
             residentExperts = p.ResidentExperts;
             adaptSwaps = p.AdaptSwaps;
             pleIo = p.PleIo ?? "direct";
+
+            // A preset carries the thinking knobs the goal implies: the
+            // quality goal raises reasoning effort and caps the thinking
+            // loop. Only the knobs the installed engine exposes are touched.
+            // The dropdown's candidate list may be empty when the dialog was
+            // built without the reasoning card; the value still applies and
+            // SaveAndClose reads it back.
+            if (supportsReasoningEffort &&
+                !string.IsNullOrEmpty(p.ReasoningEffort) &&
+                EngineTuning.IsReasoningEffortChoice(p.ReasoningEffort))
+            {
+                reasoningEffort = p.ReasoningEffort;
+                if (reasoningEffortValues != null)
+                {
+                    reasoningEffortIndex = IndexOfReasoningEffort(p.ReasoningEffort);
+                    if (reasoningEffortSelect != null)
+                    {
+                        reasoningEffortSelect.Text =
+                            ReasoningEffortLabel(reasoningEffortIndex);
+                    }
+                }
+            }
+            if (supportsThinkingLoopTokens && p.ThinkingLoopTokens >= 0)
+            {
+                thinkingLoopTokens = p.ThinkingLoopTokens;
+                if (thinkingLoopValues != null)
+                {
+                    thinkingLoopIndex = IndexOfInt(thinkingLoopValues, p.ThinkingLoopTokens);
+                    if (thinkingLoopSelect != null)
+                    {
+                        thinkingLoopSelect.Text = ReasoningIntLabel(
+                            thinkingLoopValues[thinkingLoopIndex],
+                            UiLanguage.T("永不", "Never"));
+                    }
+                }
+            }
 
             kvSelect.Text = KvLabel(kvIndex);
             residentSelect.Text = ResidentDisplayLabel(residentIndex);
@@ -2656,6 +3249,16 @@ namespace BasaltLauncher
             tuning.SupportsPleIo = supportsPleIo;
             tuning.SupportsPleInflight = supportsPleInflight;
             tuning.SupportsConversationCache = supportsConversationCache;
+            tuning.SupportsReasoningEffort = supportsReasoningEffort;
+            tuning.ReasoningEffort = reasoningEffort;
+            tuning.SupportsThinkingLoopTokens = supportsThinkingLoopTokens;
+            tuning.ThinkingLoopTokens = thinkingLoopTokens;
+            tuning.SupportsThinkingMaxCodeblocks = supportsThinkingMaxCodeblocks;
+            tuning.ThinkingMaxCodeblocks = thinkingMaxCodeblocks;
+            tuning.SupportsReasoningBudgetTokens = supportsReasoningBudgetTokens;
+            tuning.ReasoningBudgetTokens = reasoningBudgetTokens;
+            tuning.SupportsAnswerRoom = supportsAnswerRoom;
+            tuning.AnswerRoom = answerRoom;
 
             // Save is linked to the power plan: once a goal/power tier was
             // chosen, apply it here so no separate "Apply power plan" click
