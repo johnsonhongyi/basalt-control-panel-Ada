@@ -74,6 +74,122 @@ namespace BasaltLauncher
             return Path.Combine(root, ".basalt-runtime");
         }
 
+        // -----------------------------------------------------------------
+        // Scratch space
+        // -----------------------------------------------------------------
+
+        /// <summary>
+        /// Some machines point TEMP at a RAM disk that rejects writes (this
+        /// build's reference machine uses G:\Temp). The console writes the LAN
+        /// key file, the update staging folder and its probe scripts through
+        /// Path.GetTempPath(), so a read-only TEMP breaks downloads and CUDA
+        /// checks with confusing access-denied errors. Redirect the process
+        /// (and every child it starts) to a writable folder once at startup.
+        /// </summary>
+        internal static string EnsureWritableTemp()
+        {
+            string current = "";
+            try { current = Path.GetTempPath(); } catch { }
+            if (IsWritableDirectory(current))
+            {
+                return current.TrimEnd('\\');
+            }
+            foreach (string candidate in TempCandidates())
+            {
+                try
+                {
+                    Directory.CreateDirectory(candidate);
+                }
+                catch
+                {
+                    continue;
+                }
+                if (!IsWritableDirectory(candidate)) continue;
+                try
+                {
+                    Environment.SetEnvironmentVariable("TEMP", candidate);
+                    Environment.SetEnvironmentVariable("TMP", candidate);
+                }
+                catch
+                {
+                }
+                DiagnosticsLog.Warn(DiagnosticsArea.Startup, "临时目录", "系统 TEMP 不可写",
+                    "已改用可写目录", candidate);
+                return candidate;
+            }
+            return current;
+        }
+
+        private static IEnumerable<string> TempCandidates()
+        {
+            string local = "";
+            try
+            {
+                local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            }
+            catch
+            {
+            }
+            if (!string.IsNullOrWhiteSpace(local))
+            {
+                yield return Path.Combine(local, "Basalt", "tmp");
+            }
+            string launcher = AppDomain.CurrentDomain.BaseDirectory;
+            if (!string.IsNullOrWhiteSpace(launcher))
+            {
+                yield return Path.Combine(launcher, "tmp");
+            }
+        }
+
+        /// <summary>True when a real file can be created and removed here.</summary>
+        internal static bool IsWritableDirectory(string directory)
+        {
+            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+            {
+                return false;
+            }
+            string probe = Path.Combine(directory,
+                "basalt-write-" + Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                using (var stream = new FileStream(probe, FileMode.CreateNew,
+                           FileAccess.Write, FileShare.None))
+                {
+                    stream.WriteByte(0);
+                }
+                File.Delete(probe);
+                return true;
+            }
+            catch
+            {
+                try { if (File.Exists(probe)) File.Delete(probe); }
+                catch { }
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Scratch folder handed to the server. The engine and the Python
+        /// side both create temp files while loading a 35B pack, so the child
+        /// must inherit a writable TEMP even when the system one is not.
+        /// </summary>
+        internal static string ScratchForRoot(string root)
+        {
+            if (!string.IsNullOrWhiteSpace(root))
+            {
+                string local = Path.Combine(root, ".tmp");
+                try
+                {
+                    Directory.CreateDirectory(local);
+                    if (IsWritableDirectory(local)) return local;
+                }
+                catch
+                {
+                }
+            }
+            return EnsureWritableTemp();
+        }
+
         internal static string ManagedDirectory(string root, string requirements)
         {
             string prefix = "v1-" + Hash(requirements).Substring(0, 16);

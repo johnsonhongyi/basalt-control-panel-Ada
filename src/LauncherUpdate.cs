@@ -72,6 +72,14 @@ namespace BasaltLauncher
     /// </summary>
     internal static class LauncherUpdateChecker
     {
+        /// <summary>
+        /// This is a machine-specific Ada fork of the console. The public
+        /// launcher release feed ships the unmodified upstream panel, which
+        /// would bring back the sm_120-only main-card rule and the upstream
+        /// update link. Self-update is therefore disabled in this fork.
+        /// </summary>
+        internal const bool Enabled = false;
+
         internal const string RepositoryUrl = "https://github.com/Autoramurp/basalt-control-panel";
         private const string LatestApi = "https://api.github.com/repos/Autoramurp/basalt-control-panel/releases/latest";
 
@@ -82,7 +90,7 @@ namespace BasaltLauncher
                 Version version = typeof(LauncherUpdateChecker).Assembly.GetName().Version;
                 if (version == null)
                 {
-                    return "3.1.10";
+                    return "3.2.0";
                 }
                 return version.Major + "." + version.Minor + "." + Math.Max(0, version.Build);
             }

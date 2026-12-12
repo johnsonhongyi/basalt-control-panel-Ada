@@ -262,10 +262,10 @@ namespace BasaltLauncher
 
             envNoteLabel = AddLabel(envCard, "修复环境会保留模型和模型配置。", 56, 166, 236, 18,
                 7.1F, Color.FromArgb(96, 109, 123), false);
-            envDownloadLink = AddLabel(envCard, "官方下载：github.com/jesdga95/basalt/releases  ›",
+            envDownloadLink = AddLabel(envCard, "Ada 下载：github.com/KurrynDev13/Basalt-Ada/releases  ›",
                 300, 166, 360, 18, 7.1F, Color.FromArgb(201, 161, 96), false);
             envDownloadLink.Cursor = Cursors.Hand;
-            envDownloadLink.Click += delegate { OpenExternal("https://github.com/jesdga95/basalt/releases"); };
+            envDownloadLink.Click += delegate { OpenExternal("https://github.com/KurrynDev13/Basalt-Ada/releases"); };
 
             var modelCard = new CardPanel();
             modelCard.Location = new Point(28, 256);
@@ -1365,9 +1365,13 @@ namespace BasaltLauncher
             {
                 long resident = Math.Min(32768L, maxContext);
                 int minimum = BasaltModelInspector.MinKvResident(info);
-                if (minimum > 0 && resident < minimum)
+                if (minimum > 0)
                 {
-                    resident = 0;
+                    // qwen4exp's paged KV needs a resident budget larger than
+                    // a small context. It is a VRAM figure, not the context
+                    // length: clamping it to an 8K context would drop the
+                    // flag and push the whole cache to the SSD.
+                    resident = Math.Max(resident, minimum);
                 }
                 if (resident > 0)
                 {

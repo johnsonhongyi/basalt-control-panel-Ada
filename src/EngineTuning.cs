@@ -1174,13 +1174,17 @@ namespace BasaltLauncher
                 bool canResident = BasaltModelInspector.CanUseKvResident(info, modelKv);
                 int resident = canResident ? ResolveKvResidentTokens(modelKv) : 0;
                 int minimum = BasaltModelInspector.MinKvResident(info);
-                if (resident > 0 && minimum > 0) resident = Math.Max(resident, minimum);
                 long cap = ContextCap(name, selected);
                 if (resident > 0 && cap > 0)
                 {
                     resident = (int)Math.Min((long)resident, cap);
                 }
-                if (canResident && resident > 0 && (minimum <= 0 || resident >= minimum))
+                // qwen4exp needs a resident budget of at least MinKvResident
+                // (20480) even when the preset context is smaller: an 8 GB Ada
+                // card runs an 8K context with a 20K paged cache. Flooring
+                // after the cap keeps the flag instead of dropping it.
+                if (resident > 0 && minimum > 0) resident = Math.Max(resident, minimum);
+                if (canResident && resident > 0)
                 {
                     target.Set("kv-resident", resident);
                 }

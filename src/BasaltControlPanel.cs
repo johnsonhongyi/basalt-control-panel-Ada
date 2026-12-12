@@ -23,8 +23,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Start, stop, switch context, unload and monitor Basalt Qwen4-35B-A3B")]
 [assembly: AssemblyProduct("Basalt")]
 [assembly: AssemblyCompany("Local")]
-[assembly: AssemblyVersion("3.1.10.0")]
-[assembly: AssemblyFileVersion("3.1.10.0")]
+[assembly: AssemblyVersion("3.2.0.0")]
+[assembly: AssemblyFileVersion("3.2.0.0")]
 
 namespace BasaltLauncher
 {
@@ -34,6 +34,10 @@ namespace BasaltLauncher
         private static void Main()
         {
             TryEnablePerMonitorDpi();
+            // Must run before anything writes to Path.GetTempPath(): a
+            // read-only system TEMP would otherwise break downloads, the LAN
+            // key file and the CUDA probe with access-denied errors.
+            RuntimeEnvironment.EnsureWritableTemp();
             try
             {
                 // Windows 10/11 .NET 4.8 usually defaults to system TLS, but
@@ -383,7 +387,7 @@ namespace BasaltLauncher
             contextChip = new ContextChip();
             contextChip.Location = new Point(596, 10);
             contextChip.Size = new Size(136, 42);
-            contextChip.Text = Contexts[selectedContext].Label;
+            contextChip.Text = ContextChipLabel();
             contextChip.Cursor = Cursors.Hand;
             contextChip.Click += delegate { ShowContextMenu(); };
             Controls.Add(contextChip);
@@ -1070,9 +1074,53 @@ namespace BasaltLauncher
         {
             if (contextChip != null)
             {
-                contextChip.Text = Contexts[selectedContext].Label;
+                contextChip.Text = ContextChipLabel();
                 contextChip.Invalidate();
             }
+        }
+
+        /// <summary>
+        /// The preset the user picked, clamped to this card's VRAM. The chip
+        /// says "128K → 8K" when the machine cannot hold the preset, instead
+        /// of writing a context the engine will spill to the SSD.
+        /// </summary>
+        private long EffectiveTokens(int index)
+        {
+            if (index < 0 || index >= Contexts.Count)
+            {
+                return 0;
+            }
+            long requested = Contexts[index].Tokens;
+            // VRAM only: reading the model header here would touch the pack
+            // file on every repaint. The preset index itself is already
+            // reduced to the model's own context limit by the wizard.
+            long cap = GpuInfo.ContextCapMib();
+            return cap > 0 && requested > cap ? cap : requested;
+        }
+
+        private string ContextChipLabel()
+        {
+            string label = Contexts[selectedContext].Label;
+            long effective = EffectiveTokens(selectedContext);
+            long requested = Contexts[selectedContext].Tokens;
+            if (effective > 0 && effective < requested)
+            {
+                return label + " → " + FormatTokenCount(effective);
+            }
+            return label;
+        }
+
+        private static string FormatTokenCount(long tokens)
+        {
+            if (tokens >= 1024 * 1024 && tokens % (1024 * 1024) == 0)
+            {
+                return (tokens / (1024 * 1024)).ToString(CultureInfo.InvariantCulture) + "M";
+            }
+            if (tokens >= 1024 && tokens % 1024 == 0)
+            {
+                return (tokens / 1024).ToString(CultureInfo.InvariantCulture) + "K";
+            }
+            return tokens.ToString(CultureInfo.InvariantCulture);
         }
 
         private void ShowContextMenu()
@@ -1093,7 +1141,7 @@ namespace BasaltLauncher
             var items = new List<ContextSelectorItem>();
             for (int i = 0; i < Contexts.Count; i++)
             {
-                items.Add(new ContextSelectorItem(i, Contexts[i].Label, Contexts[i].Tokens));
+                items.Add(new ContextSelectorItem(i, Contexts[i].Label, EffectiveTokens(i)));
             }
             if (items.Count == 0)
             {
@@ -1103,7 +1151,7 @@ namespace BasaltLauncher
             float scale = UiScale.For(contextChip);
 
             var popup = new ContextSelectorPopup(
-                items, Contexts[selectedContext].Label, Contexts[selectedContext].Tokens, scale,
+                items, ContextChipLabel(), EffectiveTokens(selectedContext), scale,
                 contextChip);
             popup.ContextChosen += async delegate(int index)
             {
@@ -2350,7 +2398,7 @@ namespace BasaltLauncher
             if (launchDoc == null)
             {
                 argument.Append(" --max-context ");
-                argument.Append(Contexts[selectedContext].Tokens.ToString(
+                argument.Append(EffectiveTokens(selectedContext).ToString(
                     CultureInfo.InvariantCulture));
             }
             argument.Append(" --gpu ");
@@ -2520,7 +2568,7 @@ namespace BasaltLauncher
                         all.Contains("main card") || all.Contains("ada") ||
                         all.Contains("architecture"))
                     {
-                        hint = "主卡架构不支持：主卡必须是 Blackwell (sm_120)";
+                        hint = "主卡架构与当前引擎构建不匹配：Basalt-Ada 需要 sm_89（Ada），上游构建需要 Blackwell (sm_120)";
                     }
                     else if (all.Contains("visible") || all.Contains("cuda") ||
                         all.Contains("no gpu") || all.Contains("device") ||
@@ -3698,6 +3746,19 @@ namespace BasaltLauncher
             {
                 return false;
             }
+            if (!LauncherUpdateChecker.Enabled)
+            {
+                // Never offer the upstream panel: it would overwrite this
+                // Ada-specific build on the next restart.
+                if (manual && !IsDisposed && footerLabel != null)
+                {
+                    footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
+                    footerLabel.Text = UiLanguage.T(
+                        "当前为 Basalt-Ada 定制版，控制台更新已关闭。引擎更新请使用 Basalt 更新。",
+                        "Ada-specific build: console self-update is off. Use Basalt update for the engine.");
+                }
+                return false;
+            }
 
             launcherUpdateCheckRunning = true;
             launcherUpdateCheckFailed = false;
@@ -4319,7 +4380,15 @@ namespace BasaltLauncher
 
                 bool updateAvailable = string.IsNullOrWhiteSpace(local) ||
                     BasaltUpdateChecker.CompareVersions(release.Tag, local) > 0;
-                basaltUpdateAvailable = updateAvailable;
+                // The Ada engine prints only "v0.7.2", so an unknown build
+                // number compares equal to any -ada.N of the same base. Offer
+                // the Ada build explicitly instead of hiding it: it is also
+                // the way back if an upstream Blackwell package ever replaced
+                // the sm_89 binaries.
+                bool adaBuildOffered = !updateAvailable &&
+                    BasaltUpdateChecker.IsAdaTag(release.Tag) &&
+                    BasaltUpdateChecker.AdaBuildNumberOf(local) < 0;
+                basaltUpdateAvailable = updateAvailable || adaBuildOffered;
                 RefreshUpdateNotice();
                 if (updateAvailable)
                 {
@@ -4328,6 +4397,13 @@ namespace BasaltLauncher
                         : BasaltVersionLabel() + " → " + release.Tag;
                     updateButton.ForeColor = Color.FromArgb(246, 183, 89);
                     updateButton.BorderColor = Color.FromArgb(92, 68, 35);
+                }
+                else if (adaBuildOffered)
+                {
+                    updateButton.Text = BasaltVersionLabel() +
+                        UiLanguage.T(" · 安装 Ada 构建", " · Install Ada build");
+                    updateButton.ForeColor = Color.FromArgb(146, 178, 214);
+                    updateButton.BorderColor = Color.FromArgb(52, 74, 98);
                 }
                 else if (manual)
                 {
@@ -4393,10 +4469,11 @@ namespace BasaltLauncher
             }
 
             DialogResult confirm = MessageBox.Show(this,
-                "将从官方 Release 下载并安装 " + tag + "。\n" +
+                "将从 Basalt-Ada Release 下载并安装 " + tag + "。\n" +
                 ReleaseDateLine(latestBasaltPublishedAt) + "\n" +
                 "只替换 bin、serve 等运行时文件，不会改动 models、模型文件或已有配置；" +
-                "更新包会校验 SHA-256。\n\n继续吗？",
+                "更新包会校验 SHA-256。\n" +
+                "该通道只接受 -ada 构建（sm_89），上游 Blackwell 包会被拒绝。\n\n继续吗？",
                 "Basalt 控制台 · 在线更新",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question);
             if (confirm != DialogResult.Yes)
@@ -5159,6 +5236,15 @@ namespace BasaltLauncher
                 psi.EnvironmentVariables["BASALT_CONSOLE_API_KEY_FILE"] = lanKeyFilePath;
             }
             RuntimeEnvironment.SetLibraryPath(psi, python);
+            // The engine and serve/ both write scratch files while loading a
+            // pack. Hand them a writable TEMP even when the system one points
+            // at a read-only RAM disk.
+            string scratch = RuntimeEnvironment.ScratchForRoot(root);
+            if (!string.IsNullOrWhiteSpace(scratch))
+            {
+                psi.EnvironmentVariables["TEMP"] = scratch;
+                psi.EnvironmentVariables["TMP"] = scratch;
+            }
             psi.WorkingDirectory = root;
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
@@ -8182,15 +8268,62 @@ namespace BasaltLauncher
 
     internal static class BasaltUpdateChecker
     {
-        public const string RepositoryUrl = "https://github.com/jesdga95/basalt";
-        private const string RepositoryApi = "https://api.github.com/repos/jesdga95/basalt";
+        /// <summary>
+        /// This console is pinned to the Ada (sm_89) fork. Pointing the update
+        /// and online-install paths at the upstream Blackwell repository would
+        /// replace the sm_89 kernels and leave an Ada card unable to load the
+        /// engine at all, so every download goes through Basalt-Ada instead.
+        /// </summary>
+        public const string RepositoryUrl = "https://github.com/KurrynDev13/Basalt-Ada";
+        public const string UpstreamRepositoryUrl = "https://github.com/jesdga95/basalt";
+        private const string RepositoryApi = "https://api.github.com/repos/KurrynDev13/Basalt-Ada";
         private const string LatestReleaseApi = RepositoryApi + "/releases/latest";
         private static bool tlsReady;
 
+        /// <summary>
+        /// True for a release tag that belongs to the Ada fork
+        /// (v0.7.2-ada.6). An upstream tag has no -ada suffix and would ship
+        /// Blackwell kernels.
+        /// </summary>
+        public static bool IsAdaTag(string tag)
+        {
+            return !string.IsNullOrWhiteSpace(tag) &&
+                tag.IndexOf("-ada", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         public static string ReadLocalVersion(string root)
         {
+            // The Ada build prints only "v0.7.2" from --version, so the build
+            // number of the last install is remembered beside the runtime.
+            try
+            {
+                string marker = Path.Combine(root ?? "", ".basalt-build");
+                if (File.Exists(marker))
+                {
+                    string text = File.ReadAllText(marker).Trim();
+                    int end = text.IndexOfAny(new[] { '\r', '\n' });
+                    if (end >= 0) text = text.Substring(0, end);
+                    if (!string.IsNullOrWhiteSpace(text)) return NormalizeTag(text.Trim());
+                }
+            }
+            catch
+            {
+            }
             string exe = Path.Combine(root, "bin", "basalt.exe");
             return File.Exists(exe) ? ReadVersionFromExe(exe, root, RuntimeEnvironment.Python(root)) : null;
+        }
+
+        internal static void WriteBuildMarker(string root, string tag)
+        {
+            if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(tag)) return;
+            try
+            {
+                File.WriteAllText(Path.Combine(root, ".basalt-build"), tag + Environment.NewLine,
+                    new UTF8Encoding(false));
+            }
+            catch
+            {
+            }
         }
 
         public static string ReadVersionFromExe(string exe, string workingDirectory, string python, bool verifyPackage = false)
@@ -8293,9 +8426,48 @@ namespace BasaltLauncher
             Version b;
             if (TryParseVersion(left, out a) && TryParseVersion(right, out b))
             {
-                return a.CompareTo(b);
+                int baseCompare = a.CompareTo(b);
+                if (baseCompare != 0)
+                {
+                    return baseCompare;
+                }
+                // Same upstream base. The Ada fork adds its own build
+                // counter (-ada.6); a side without one is the plain engine
+                // version, which cannot be ordered against it, so both count
+                // as the same build instead of flagging a phantom update.
+                int leftBuild = AdaBuildNumber(left);
+                int rightBuild = AdaBuildNumber(right);
+                if (leftBuild < 0 || rightBuild < 0)
+                {
+                    return 0;
+                }
+                return leftBuild.CompareTo(rightBuild);
             }
             return string.Compare(left ?? "", right ?? "", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static int AdaBuildNumber(string tag)
+        {
+            return AdaBuildNumberOf(tag);
+        }
+
+        /// <summary>
+        /// The -ada.N build counter of a tag, or -1 when the tag carries none
+        /// (an upstream tag, or a local engine that prints only "v0.7.2").
+        /// </summary>
+        public static int AdaBuildNumberOf(string tag)
+        {
+            if (string.IsNullOrWhiteSpace(tag))
+            {
+                return -1;
+            }
+            Match match = Regex.Match(tag, @"-ada\.?(\d+)", RegexOptions.IgnoreCase);
+            int value;
+            return match.Success &&
+                int.TryParse(match.Groups[1].Value, NumberStyles.Integer,
+                    CultureInfo.InvariantCulture, out value)
+                ? value
+                : -1;
         }
 
         public static BasaltReleaseAsset FetchWindowsAsset(string tag)
@@ -8383,7 +8555,7 @@ namespace BasaltLauncher
 
         private static BasaltReleaseInfo FetchFromReleasesAtom(CancellationToken cancel)
         {
-            string xml = FetchText("https://github.com/jesdga95/basalt/releases.atom", cancel);
+            string xml = FetchText(RepositoryUrl + "/releases.atom", cancel);
             string entry = FirstAtomEntry(xml);
             Match link = Regex.Match(entry, "<link[^>]*href=\"([^\"]+)\"", RegexOptions.IgnoreCase);
             if (!link.Success)
@@ -8411,7 +8583,7 @@ namespace BasaltLauncher
 
         private static DateTime? FetchRepositoryPushedAtFromAtom()
         {
-            string xml = FetchText("https://github.com/jesdga95/basalt/commits/main.atom");
+            string xml = FetchText(RepositoryUrl + "/commits/main.atom");
             string entry = FirstAtomEntry(xml);
             DateTime? updated = ParseAtomUpdated(entry);
             if (!updated.HasValue)
@@ -8708,6 +8880,16 @@ namespace BasaltLauncher
             CancellationToken cancel)
         {
             cancel.ThrowIfCancellationRequested();
+            if (!BasaltUpdateChecker.IsAdaTag(tag))
+            {
+                // An upstream release ships Blackwell-only kernels. Installing
+                // it would replace the sm_89 binaries and leave this machine
+                // unable to load the engine, so it is refused here instead of
+                // after the files have already been swapped.
+                throw new InvalidOperationException(
+                    "拒绝安装上游 " + tag + "：该包只含 Blackwell (sm_120) 内核，" +
+                    "装上去会覆盖当前的 Ada (sm_89) 引擎。请使用 Basalt-Ada 的 -ada 版本。");
+            }
             BasaltReleaseAsset asset = BasaltUpdateChecker.FetchWindowsAsset(tag);
             string staging = StagingDirectory(target);
             var prepared = new BasaltPreparedUpdate();
@@ -8892,6 +9074,7 @@ namespace BasaltLauncher
             catch
             {
             }
+            BasaltUpdateChecker.WriteBuildMarker(root, prepared.Tag);
             if (progress != null) progress("引擎文件替换完成");
         }
 

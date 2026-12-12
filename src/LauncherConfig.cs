@@ -745,13 +745,29 @@ namespace BasaltLauncher
             }
             else
             {
+                string architecture = (info.Architecture ?? "").Trim().ToLowerInvariant();
+                // qwen4exp's k8v4/k8v5 stream keeps a fixed VRAM budget for
+                // the paged cache. That budget is not the context length, so
+                // a small context (8K on an 8 GB Ada card) must not shrink or
+                // drop it: without the flag the whole cache goes to the SSD.
+                bool pagedQwen4 = architecture == "qwen4exp";
                 object residentValue;
                 bool hasResident = selected.TryGetValue("kv-resident", out residentValue);
                 if (!hasResident)
                 {
                     hasResident = engine.TryGetValue("kv-resident", out residentValue);
                 }
-                if (hasResident)
+                int minimum = BasaltModelInspector.MinKvResident(info);
+                if (!hasResident && pagedQwen4 && minimum > 0)
+                {
+                    // The preset predates this model. Write the streaming
+                    // budget the engine needs instead of silently launching a
+                    // paged KV layout with no resident cache.
+                    engine["kv-resident"] = minimum;
+                    selected.Remove("kv-resident");
+                    hasResident = false;
+                }
+                else if (hasResident)
                 {
                     int resident;
                     if (int.TryParse(Convert.ToString(residentValue), NumberStyles.Integer,
@@ -768,11 +784,16 @@ namespace BasaltLauncher
                         {
                             maxContext = requested;
                         }
-                        if (maxContext > 0 && resident > maxContext)
+                        // A paged qwen4exp cache is capped by the context, but
+                        // never below the model's resident floor: an 8K context
+                        // on an 8 GB card still keeps a 20K paged window.
+                        long upper = pagedQwen4 && minimum > 0
+                            ? Math.Max(maxContext, minimum)
+                            : maxContext;
+                        if (upper > 0 && resident > upper)
                         {
-                            resident = (int)Math.Min(maxContext, int.MaxValue);
+                            resident = (int)Math.Min(upper, int.MaxValue);
                         }
-                        int minimum = BasaltModelInspector.MinKvResident(info);
                         bool peerPair = false;
                         object gpuMode;
                         if (selected.TryGetValue("gpu-mode", out gpuMode))
@@ -784,8 +805,8 @@ namespace BasaltLauncher
                             string.Equals((info.Architecture ?? "").Trim(), "qwen35",
                                 StringComparison.OrdinalIgnoreCase) &&
                             maxContext > 0 && resident < maxContext;
-                        if ((minimum > 0 && maxContext > 0 && maxContext < minimum) ||
-                            partialPeerQwen35)
+                        if ((!pagedQwen4 && minimum > 0 && maxContext > 0 &&
+                             maxContext < minimum) || partialPeerQwen35)
                         {
                             // Qwen3.8-27B on a peer pair refuses to start with
                             // a residency shorter than the full context; drop

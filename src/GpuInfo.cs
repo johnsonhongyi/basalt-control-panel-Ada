@@ -32,6 +32,17 @@ namespace BasaltLauncher
     /// </summary>
     internal static class GpuInfo
     {
+        /// <summary>
+        /// Lowest compute capability this console accepts as a main card.
+        /// The console is pinned to the Basalt-Ada build (sm_89), so an Ada
+        /// card is a first-class main card here; Blackwell stays supported
+        /// because the same console can drive an upstream build.
+        /// </summary>
+        internal const double MinMainCompute = 8.9;
+
+        /// <summary>Blackwell (sm_120 / sm_121) keeps the preferred slot.</summary>
+        internal const double BlackwellCompute = 11.9;
+
 #if BASALT_GPU_SIMULATION
         // Test-build only: add a deterministic second card after the real
         // nvidia-smi rows. The production build never defines this symbol.
@@ -146,11 +157,12 @@ namespace BasaltLauncher
 
         /// <summary>
         /// The cards the console selects when the user has not chosen any.
-        /// Only a known Blackwell card is a candidate for the main card; an
-        /// unknown compute capability is left for the engine's preflight to
-        /// verify rather than being mixed into a peer launch automatically.
-        /// The console itself offers two slots, so an engine that accepts four
-        /// cards still gets at most two from the automatic path.
+        /// A Blackwell card wins the main slot when both architectures are
+        /// present, otherwise an Ada card (this fork's native target) takes
+        /// it. An unknown compute capability is left for the engine's
+        /// preflight to verify rather than being mixed into a peer launch
+        /// automatically. The console itself offers two roles, so an engine
+        /// that accepts four cards still gets at most two from this path.
         /// </summary>
         internal static List<int> AutomaticCards(BasaltModelInfo info,
             IList<GpuReading> gpus)
@@ -162,19 +174,24 @@ namespace BasaltLauncher
             }
 
             GpuReading main = null;
-            for (int i = 0; i < gpus.Count; i++)
-            {
-                if (TierOf(gpus[i]) == GpuTier.Supported)
-                {
-                    main = gpus[i];
-                    break;
-                }
-            }
-            if (main == null)
+            // Pass 1: Blackwell. Pass 2: any supported arch (Ada). Pass 3:
+            // cards whose capability the driver did not report.
+            for (int pass = 0; pass < 3 && main == null; pass++)
             {
                 for (int i = 0; i < gpus.Count; i++)
                 {
-                    if (TierOf(gpus[i]) == GpuTier.Unverified)
+                    GpuTier tier = TierOf(gpus[i]);
+                    if (pass == 0 && tier == GpuTier.Supported && IsBlackwell(gpus[i]))
+                    {
+                        main = gpus[i];
+                        break;
+                    }
+                    if (pass == 1 && tier == GpuTier.Supported)
+                    {
+                        main = gpus[i];
+                        break;
+                    }
+                    if (pass == 2 && tier == GpuTier.Unverified)
                     {
                         main = gpus[i];
                         break;
@@ -220,34 +237,77 @@ namespace BasaltLauncher
             {
                 return GpuTier.Unverified;
             }
-            return gpu.ComputeCapability >= 11.9
-                ? GpuTier.Supported
-                : GpuTier.Unsupported;
+            if (gpu.ComputeCapability >= MinMainCompute)
+            {
+                return GpuTier.Supported;
+            }
+            // Ampere (sm_86) and Turing (sm_75) can only join a launch when
+            // the installed build was compiled with -DPEER_AMPERE=ON, which
+            // the console cannot see from here. Leave that answer to the
+            // engine preflight instead of hiding the card.
+            if (gpu.ComputeCapability >= 7.5)
+            {
+                return GpuTier.Unverified;
+            }
+            return GpuTier.Unsupported;
+        }
+
+        internal static bool IsAda(GpuReading gpu)
+        {
+            return gpu != null && gpu.ComputeCapability >= 0 &&
+                Math.Abs(gpu.ComputeCapability - 8.9) < 0.01;
+        }
+
+        internal static bool IsBlackwell(GpuReading gpu)
+        {
+            return gpu != null && gpu.ComputeCapability >= BlackwellCompute;
+        }
+
+        /// <summary>Short architecture tag for the card rows.</summary>
+        internal static string ArchitectureLabel(GpuReading gpu)
+        {
+            if (gpu == null || gpu.ComputeCapability < 0)
+            {
+                return UiLanguage.T("算力未知", "capability unknown");
+            }
+            if (IsBlackwell(gpu)) return "Blackwell";
+            if (IsAda(gpu)) return "Ada";
+            return "sm_" + gpu.ComputeCapability.ToString("0.0",
+                CultureInfo.InvariantCulture);
         }
 
         internal static bool CanBeMain(GpuReading gpu)
         {
+            GpuTier tier = TierOf(gpu);
+            if (tier == GpuTier.Supported)
+            {
+                return true;
+            }
             // An unknown capability (an older driver that does not print
             // compute_cap) is not rejected here: the engine preflight is the
-            // authority. A known pre-Blackwell card cannot be the main card.
-            return TierOf(gpu) != GpuTier.Unsupported;
+            // authority. A known pre-Ada card cannot be the main card.
+            return tier == GpuTier.Unverified && gpu.ComputeCapability < 0;
         }
 
         internal static bool CanBePeer(GpuReading gpu, BasaltModelInfo info)
         {
-            GpuTier tier = TierOf(gpu);
-            if (tier == GpuTier.Supported || tier == GpuTier.Unverified)
+            if (gpu == null)
             {
-                return true;
+                return false;
             }
-            // Ada peer support is a build-time choice (-DPEER_ADA=ON). The
-            // console labels it as unverified and lets the engine preflight
-            // give the definitive answer for the installed build.
-            if (gpu != null && Math.Abs(gpu.ComputeCapability - 8.9) < 0.01)
+            if (TierOf(gpu) == GpuTier.Unsupported)
             {
-                return SupportsAdaPeer(info);
+                return false;
             }
-            return false;
+            // The engine refuses a peer card for MXFP8 expert packs, so the
+            // console does not offer one either.
+            if (BasaltModelInspector.HasMxfp8Experts(info))
+            {
+                return false;
+            }
+            // Everything else (Ada peer included) is offered and the engine
+            // preflight gives the definitive answer for the installed build.
+            return true;
         }
 
         internal static bool SupportsAdaPeer(BasaltModelInfo info)
@@ -313,6 +373,80 @@ namespace BasaltLauncher
                 return 0;
             }
             return gpu.TaskManagerIndex >= 0 ? gpu.TaskManagerIndex : gpu.Index;
+        }
+
+        private static long cachedVramMib = -1;
+        private static DateTime cachedVramAt;
+
+        /// <summary>
+        /// Overrides the VRAM seen by config generation. -1 means "read the
+        /// installed cards". Tests set this so context and KV assertions do
+        /// not depend on the build machine's GPU.
+        /// </summary>
+        internal static long VramOverrideMib = -1;
+
+        /// <summary>
+        /// Total VRAM of the largest usable card, used to keep generated
+        /// configs inside what the machine can actually hold. Cached longer
+        /// than the readings because it is queried from layout code.
+        /// </summary>
+        internal static long PrimaryVramMib()
+        {
+            if (VramOverrideMib >= 0)
+            {
+                return VramOverrideMib;
+            }
+            lock (cacheLock)
+            {
+                if (cachedVramMib >= 0 &&
+                    (DateTime.UtcNow - cachedVramAt).TotalSeconds < 30)
+                {
+                    return cachedVramMib;
+                }
+            }
+            long value = 0;
+            foreach (GpuReading gpu in Read())
+            {
+                if (gpu == null || gpu.MemoryTotalMib <= 0) continue;
+                if (TierOf(gpu) == GpuTier.Unsupported) continue;
+                if (gpu.MemoryTotalMib > value) value = (long)gpu.MemoryTotalMib;
+            }
+            lock (cacheLock)
+            {
+                cachedVramMib = value;
+                cachedVramAt = DateTime.UtcNow;
+            }
+            return value;
+        }
+
+        /// <summary>
+        /// The context budget used by config generation: the VRAM-derived cap
+        /// unless a caller overrode the VRAM figure.
+        /// </summary>
+        internal static long ContextCapMib()
+        {
+            return ContextCapForVram(PrimaryVramMib());
+        }
+
+        /// <summary>
+        /// Largest context this much VRAM can hold with the expert tier
+        /// resident. The presets top out at 1M tokens, which is a 24 GB+
+        /// setting; on an 8 GB Ada card the KV cache would push the experts
+        /// to the SSD and collapse decode speed, so the generated config is
+        /// clamped to the card instead. 0 means "no local cap".
+        /// </summary>
+        internal static long ContextCapForVram(long vramMib)
+        {
+            if (vramMib <= 0)
+            {
+                return 0;
+            }
+            if (vramMib < 9216) return 8192;      // 8 GB class (RTX 4060 Laptop)
+            if (vramMib < 12288) return 16384;    // 10-11 GB
+            if (vramMib < 16384) return 32768;    // 12 GB
+            if (vramMib < 24576) return 65536;    // 16-20 GB
+            if (vramMib < 32768) return 131072;   // 24 GB
+            return 0;                             // 32 GB+: preset is fine
         }
 
         private static void EnsureUniqueDisplayNumbers(List<GpuReading> rows)

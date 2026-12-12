@@ -2,6 +2,7 @@
 *.pdb
 *.obj
 *.o
+.tmp/
 dist/
 obj/
 bin/

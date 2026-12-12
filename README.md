@@ -1,20 +1,25 @@
-# Basalt 控制台
+# Basalt 控制台 · Ada 定制版
 
-一个面向 Windows 的 Basalt 本地推理启动器/控制台。它是独立项目，不是 Basalt 官方客户端。
+一个面向 Windows 的 Basalt 本地推理启动器/控制台，已按 **Basalt-Ada（sm_89）** 分支和本机环境定制。它是独立项目，不是 Basalt 官方客户端。
 
 启动器只负责启动、停止、监控和配置 Basalt，不包含 Basalt 引擎源码、Python 运行环境或模型文件。
 
-> 当前版本 `3.1.10`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
+> 当前版本 `3.2.0`。安装包还没有代码签名，Windows 可能提示“未知发布者”，这不是安装失败。
 
-## 3.1.10 更新内容
+## 3.2.0 更新内容（Ada 适配）
 
-本次为体验优化版本，主要优化首页更新提示、模型库和自动停止设置的使用体验，并修复了一些细节问题。
+- **主卡放开**：sm_89（RTX 40 系，含 RTX 4060 Laptop）可作为主卡；不再要求 Blackwell sm_120。两张卡同时在位时 Blackwell 仍优先。
+- **主副卡自由选择**：任何受支持的 NVIDIA 卡都能被设为主卡或副卡，架构不再作为硬性门槛；最终由引擎 `--gpu-plan` 预检决定，MXFP8 专家包仍按引擎限制只能用单卡。
+- **按显存生成配置**：不再把 128K～1M 档原样写进 8GB 显卡。生成配置和启动配置会按显存钳制上下文（8GB → 8192），低显存 Qwen4 默认 `k8v4` + `kv-resident=20480`，保留 `drafter=mtp`/`spec`。主界面档位显示 `128K → 8K` 说明实际值。
+- **更新通道改为 Basalt-Ada**：在线安装与引擎更新只指向 `KurrynDev13/Basalt-Ada`，只接受 `-ada` 版本；上游 Blackwell 包会在下载前被拒绝，避免 sm_89 内核被覆盖。
+- **启动环境适配**：启动服务时把 `TEMP/TMP` 指向可写的 `<Basalt 根目录>\.tmp`（本机系统 TEMP 是只读 RAM 盘 `G:\Temp`），并沿用 venv 内 CUDA 13 的 cuBLAS/cudart 路径。
+- **关闭控制台自更新**：启动器自身的公开更新源会覆盖这份 Ada 定制版，已停用；引擎更新仍可用。
 
 ## 适配范围
 
 - **系统**：Windows 10/11 x64，需要 .NET Framework 4.8。
-- **显卡**：NVIDIA Blackwell（sm_120）主卡，覆盖 RTX 50 系列；实际可用性取决于模型、显存、上下文和启动前预检。
-- **不支持**：AMD / Intel 显卡、macOS、Linux。
+- **显卡**：NVIDIA Ada Lovelace（sm_89，RTX 40 系）为定制目标；Blackwell（sm_120，RTX 50 系）也可作为主卡。实际可用性取决于模型、显存、上下文和启动前预检。
+- **不支持**：AMD / Intel 显卡作为推理卡、macOS、Linux。
 
 ## 功能
 
@@ -34,19 +39,21 @@
 | 1M | `basalt_config_1m.json` | 1,048,576 |
 - 从 `models` 目录识别可用的 `.basalt` 模型
 - 多显卡配置：支持主显卡、副显卡和停用角色，保存前检查模型与 GPU 约束
-- 首次启动配置向导：选择本地 Basalt 目录，或从官方 Release 在线安装运行时
+- 首次启动配置向导：选择本地 Basalt 目录，或从 Basalt-Ada Release 在线安装运行时
 - 自动检查 `bin\basalt.exe`、`serve`、Python 环境（`.venv` 或 `.basalt-runtime`）、配置和模型；同模型只补齐缺失配置、保留有效调优；换模型时备份 `.previous-*` 后按新模型重建
 - 模型库内置官方目录与社区目录：官方页保留 12 个可下载的主目录包，社区页列出 7 个第三方 Basalt v2 构建；社区包不属于官方发布，下载前请自行确认来源、许可和安全风险
 - 按模型架构自动校正 `kv`、`vision`、`prefill`、专家常驻/文件映射和草稿参数，避免换模型后被引擎拒绝
 - Agent 配置查看与复制
-- 在 GUI 内检查并安装 Basalt 上游更新
+- 在 GUI 内检查并安装 Basalt-Ada 更新（只接受 `-ada` 构建，不装上游 Blackwell 包）
+- 控制台自身不联网自更新，避免被上游版本覆盖这份 Ada 定制版
 - 可选的“启动时打开 Web UI”开关
 - 自动寻找 Basalt 根目录；找不到时打开配置向导
 
 ## 运行前提
 
 - Windows 10/11 x64，.NET Framework 4.8。
-- 主卡要求 NVIDIA Blackwell（sm_120），当前界面最多两张卡；RTX 50 系列中符合该架构的显卡可用。实际显存、模型和上下文组合以启动前 `--gpu-plan` 预检为准。
+- 主卡支持 NVIDIA Ada Lovelace（sm_89，RTX 40 系）与 Blackwell（sm_120，RTX 50 系）；当前界面提供主卡 + 副卡两个角色，角色可自由指派，不再按架构硬拦。实际显存、模型和上下文组合以启动前 `--gpu-plan` 预检为准。
+- 8GB 显卡（例如 RTX 4060 Laptop）会自动把预设上下文钳制到 8192，并采用 `k8v4` + `kv-resident=20480`，避免专家被挤到 SSD。
 - 不需要用户单独安装 Python 或 CUDA Toolkit。配置向导支持 Python 3.12 及以上 x64，优先复用兼容环境，需要下载解释器时默认使用 Python 3.13。向导会检查服务依赖和 CUDA 运行库（`nvidia-cuda-runtime` / `nvidia-cublas`）；如果目录已有可用 `.venv` 也可以直接使用。
 - 首次在线安装默认优先使用国内镜像；镜像不可用时回退 GitHub、PyPI、python.org 等官方源。
 
@@ -74,15 +81,23 @@ D:\Basalt\
 
 ### 也可以在线安装运行环境
 
-如果没有本地 Basalt 压缩包，可以在配置向导里选择目标目录，点“立即在线配置”。启动器会从官方 Release 下载 Windows x64 运行时并校验 SHA-256，模型仍然需要按上面的方式放进 `models`。
+如果没有本地 Basalt 压缩包，可以在配置向导里选择目标目录，点“立即在线配置”。启动器会从 **Basalt-Ada** 的 Release 下载 Windows x64 运行时并校验 SHA-256，模型仍然需要按上面的方式放进 `models`。
 
 在已有完整引擎的目录中，“修复 / 更新环境”会检查 Python、固定版本依赖及 CUDA，必要时新建托管环境，保留用户的 .venv。向导会运行 `basalt.exe --version` 验证引擎。若确认 `bin` 中的 CUDA 13 DLL 与可用运行库冲突，修复会将冲突文件保存在 `.basalt-runtime/dll-backups/`，失败时尝试还原。引擎版本更新请使用主界面的在线更新功能。
 
-在线更新会替换 `bin`、`serve`、`data` 等运行时文件，不会修改 `models` 文件夹、已有模型文件或 `basalt_config*.json` 配置；更新 `data` 时会保留新包中不存在的用户 profile 文件。更新包下载后会校验 SHA-256，解压时会拒绝包含 `../` 等路径穿越条目的 ZIP。
+在线更新会替换 `bin`、`serve`、`data` 等运行时文件，不会修改 `models` 文件夹、已有模型文件或 `basalt_config*.json` 配置；更新 `data` 时会保留新包中不存在的用户 profile 文件。更新包下载后会校验 SHA-256，解压时会拒绝包含 `../` 等路径穿越条目的 ZIP。**只接受 `-ada` 版本**：上游 Blackwell 包会在下载前被拒绝，防止 sm_89 内核被覆盖。安装成功后根目录写入 `.basalt-build` 记录构建号，下次检查即可精确比较 Ada 版本号。
 
 > 首次安装和更新默认优先国内镜像；镜像不可用时会回退 GitHub、PyPI / python.org。若仍然无法访问，请使用手动 ZIP + 本地 `.venv`，或配置可用的网络代理。
 
-官方 Release 下载地址：<https://github.com/jesdga95/basalt/releases>
+Basalt-Ada Release 下载地址：<https://github.com/KurrynDev13/Basalt-Ada/releases>
+
+### 本机环境说明
+
+针对 `D:\JohnsonProgram\basalt` 这套环境：
+- 引擎 `v0.7.2`（Ada 分支），模型 `Qwen4-35B-A3B-abliterated-NVFP4.basalt`，端口 `8081`；
+- Python 位于 `.basalt-runtime/v1-130deaf820714efe/Scripts/python.exe`，CUDA 13 运行库在 venv 的 `nvidia/cu13/bin/x86_64`；
+- 系统 `TEMP` 指向只读 RAM 盘 `G:\Temp`，控制台运行前会把它重定向到可写目录，启动的子进程继承 `<Basalt 根目录>\.tmp`；
+- 控制台生成的实际启动配置为 `.basalt-launch.json`，本机应当是 `max-context=8192`、`kv=k8v4`、`kv-resident=20480`、`drafter=mtp`、`spec=8`。
 
 ### 控制台放在哪里
 
@@ -107,7 +122,7 @@ D:\Basalt\
 
 ## 构建
 
-需要 Windows 和 .NET Framework 4.8（Windows 10/11 通常已自带）。
+需要 Windows 和 .NET Framework 4.8（Windows 10/11 通常已自带）。如果系统 `TEMP` 不可写（例如指向只读 RAM 盘），`build.ps1` 会自动改用仓库下的 `.tmp` 作为编译临时目录。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1
@@ -132,7 +147,7 @@ powershell -ExecutionPolicy Bypass -File .\build-installer.ps1
 输出：
 
 ```text
-dist\BasaltControlPanel-Setup-3.1.10.exe
+dist\BasaltControlPanel-Setup-3.2.0.exe
 dist\SHA256SUMS.txt
 ```
 
@@ -156,11 +171,11 @@ dist\SHA256SUMS.txt
 - `cache/`、日志和用户配置
 - 上游 Basalt 的源码与文档
 
-这些内容应从 Basalt 官方 Release 获取，或使用用户自己的本地文件。
+这些内容应从 Basalt-Ada / 上游 Basalt 的 Release 获取，或使用用户自己的本地文件。
 
 ## 后续计划
 
-- 启动器自身更新（当前仅支持更新上游 Basalt，启动器自身更新尚未实现）
+- 控制台自更新（Ada 定制版当前有意关闭，避免被上游版本覆盖）
 - 代码签名和安装包自动发布（当前可本地生成安装包，但未签名）
 - 更细的模型兼容性提示（显存、上下文、量化格式）
 

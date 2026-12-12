@@ -6,6 +6,21 @@ if (-not (Test-Path -LiteralPath $csc)) {
     throw '找不到 .NET Framework 4.x 的 csc.exe，请安装 .NET Framework 4.8 后重试。'
 }
 
+# csc.exe writes intermediate files to TEMP. Some machines point TEMP at a
+# read-only RAM disk (G:\Temp on the reference box), and the compiler then
+# fails with "拒绝访问" while writing the output. Fall back to a local folder.
+$probe = Join-Path ([IO.Path]::GetTempPath()) ('basalt-probe-' + [guid]::NewGuid().ToString('N'))
+try {
+    [IO.File]::WriteAllText($probe, 'x')
+    Remove-Item -LiteralPath $probe -ErrorAction SilentlyContinue
+} catch {
+    $fallback = Join-Path $root '.tmp'
+    New-Item -ItemType Directory -Force -Path $fallback | Out-Null
+    $env:TEMP = $fallback
+    $env:TMP = $fallback
+    Write-Host ('TEMP 不可写，已改用：' + $fallback)
+}
+
 $out = Join-Path $root 'Basalt控制台.exe'
 $icon = Join-Path $root 'assets\Basalt512.ico'
 $manifest = Join-Path $root 'src\BasaltControlPanel.manifest'

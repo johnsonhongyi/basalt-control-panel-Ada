@@ -708,7 +708,8 @@ namespace BasaltLauncher
             }
             if (GpuInfo.TierOf(gpus[rowIndex]) == GpuInfo.GpuTier.Unsupported)
             {
-                return UiLanguage.T("架构不兼容：需要 Blackwell", "Incompatible: Blackwell required");
+                return UiLanguage.T("架构不兼容：需要 Ada (sm_89) 或更高",
+                    "Incompatible: Ada (sm_89) or newer required");
             }
             return UiLanguage.T("不可作为主卡", "Cannot be main");
         }
@@ -734,8 +735,9 @@ namespace BasaltLauncher
         {
             string text = GpuInfo.FormatGiB(gpu.MemoryTotalMib) +
                 (gpu.ComputeCapability > 0
-                    ? " · sm_" + gpu.ComputeCapability.ToString("0.0")
-                    : " · 算力未知");
+                    ? " · sm_" + gpu.ComputeCapability.ToString("0.0") +
+                      " (" + GpuInfo.ArchitectureLabel(gpu) + ")"
+                    : " · " + GpuInfo.ArchitectureLabel(gpu));
             if (!view.Contains(gpu))
             {
                 text += UiLanguage.T(" · 环境不可见", " · not visible");
@@ -779,8 +781,8 @@ namespace BasaltLauncher
                     return UiLanguage.T("当前模型没有可用的推理显卡。",
                         "This model has no usable inference GPU.");
                 }
-                return UiLanguage.T("没有可用的主卡：需要 Blackwell (sm_120)。",
-                    "No usable main GPU: Blackwell (sm_120) is required.");
+                return UiLanguage.T("没有可用的主卡：需要 Ada (sm_89) 或更高架构。",
+                    "No usable main GPU: Ada (sm_89) or newer is required.");
             }
 
             string plan = UiLanguage.T("主卡 GPU ", "Main GPU ") +
@@ -881,6 +883,19 @@ namespace BasaltLauncher
             var problems = new List<string>();
             AuditContainer(this, problems);
             return problems;
+        }
+
+        /// <summary>Exposed so checks can assert the row text a user sees.</summary>
+        internal string StatusTextForTest()
+        {
+            return StatusText();
+        }
+
+        /// <summary>Exposed so checks can assert the per-card detail text.</summary>
+        internal string DetailTextForTest(int gpuIndex)
+        {
+            int rowIndex = IndexOfGpu(gpuIndex);
+            return rowIndex < 0 ? "" : DetailText(gpus[rowIndex]);
         }
 
         internal bool KeyboardNavigationReady()

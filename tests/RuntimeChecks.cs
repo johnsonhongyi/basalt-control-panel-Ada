@@ -93,6 +93,8 @@ internal static class RuntimeChecks
         Assert(tuning.Save(root) == 7 && EngineTuning.Load(root).Prefill == "8192", "Numeric prefill round trip");
         tuning.Prefill = "auto";
         tuning.Save(root);
+        BasaltModelInfo sampleInfo = BasaltModelInspector.Inspect(model);
+        Assert(sampleInfo.Valid, "Tuning model header is readable");
         for (int i = 0; i < SetupWizardForm.ContextConfigs.Length; i++)
         {
             var doc = LauncherConfig.Read(Path.Combine(root, SetupWizardForm.ContextConfigs[i]));
@@ -1004,9 +1006,10 @@ internal static class RuntimeChecks
         var doc = LauncherConfig.Read(Path.Combine(root, "basalt_config_1m.json"));
         var entry = (Dictionary<string, object>)((IList)doc["models"])[0];
         var engine = LauncherConfig.Section(doc, "engine");
+        BasaltModelInfo qwenInfo = BasaltModelInspector.Inspect(qwen);
         Assert(Convert.ToInt64(entry["max-context"]) == 262144, "Context clamped to model limit");
         Assert(Equals(entry["kv"], "int8") && Equals(entry["vision"], "dynamic"), "Qwen KV and vision");
-        Assert(Equals(engine["resident-experts"], true) && Equals(engine["kv-resident"], 32768)
+        Assert(Equals(engine["resident-experts"], true) && Convert.ToInt64(engine["kv-resident"]) == 32768
             && !engine.ContainsKey("spec") && !engine.ContainsKey("suffix-draft")
             && Equals(engine["ple-io"], "direct"), "Qwen engine profile follows engine drafter defaults");
 
@@ -1162,7 +1165,7 @@ internal static class RuntimeChecks
         var q35doc = LauncherConfig.Read(Path.Combine(q35root, "basalt_config.json"));
         var q35entry = (Dictionary<string, object>)((IList)q35doc["models"])[0];
         var q35engine = LauncherConfig.Section(q35doc, "engine");
-        Assert(Equals(q35entry["kv"], "fp16") && Equals(q35engine["kv-resident"], 32768),
+        Assert(Equals(q35entry["kv"], "fp16") && Convert.ToInt64(q35engine["kv-resident"]) == 32768,
             "Qwen35 defaults to fp16 with resident KV");
         new EngineTuning { Kv = "int8", Prefill = "auto", VramReserveMib = 1024, RamReserveMib = 2048,
             Spec = 8, SuffixDraft = 3 }.Save(q35root);
@@ -1768,6 +1771,125 @@ internal static class RuntimeChecks
             new BasaltModelInfo { Valid = true, Architecture = "qwen4exp" }, unknownPeers);
         Assert(autoUnknown.Count == 2 && autoUnknown[0] == 0 && autoUnknown[1] == 2,
             "automatic selection never mixes an unverified card into peer mode");
+
+        // --- Ada (sm_89) is a first-class main card in this fork ---------
+        var ada = new List<GpuReading>
+        {
+            new GpuReading
+            {
+                Index = 0, TaskManagerIndex = 0, Uuid = "GPU-4060",
+                Name = "NVIDIA GeForce RTX 4060 Laptop GPU",
+                MemoryTotalMib = 8188, ComputeCapability = 8.9
+            }
+        };
+        Assert(GpuInfo.TierOf(ada[0]) == GpuInfo.GpuTier.Supported &&
+            GpuInfo.CanBeMain(ada[0]) && GpuInfo.IsAda(ada[0]) &&
+            GpuInfo.ArchitectureLabel(ada[0]) == "Ada",
+            "Ada sm_89 is a supported main card");
+        List<int> adaAuto = GpuInfo.AutomaticCards(
+            new BasaltModelInfo { Valid = true, Architecture = "qwen4exp" }, ada);
+        Assert(adaAuto.Count == 1 && adaAuto[0] == 0,
+            "a single Ada card is selected automatically");
+        using (var adaDialog = new GpuConfigForm(ada, null,
+                   new BasaltModelInfo { Valid = true, Architecture = "qwen4exp" }))
+        {
+            Assert(adaDialog.BuildSelection().Count == 1 && adaDialog.MainCardIndex == 0,
+                "the Ada card can be chosen as main in the dialog");
+            Assert(adaDialog.LayoutProblems().Count == 0,
+                "Ada single-card dialog stays unclipped");
+            Assert(adaDialog.StatusTextForTest().Contains("主卡 GPU"),
+                "the Ada card is reported as main instead of 'no usable main card': " +
+                adaDialog.StatusTextForTest());
+            Assert(!adaDialog.DetailTextForTest(0).Contains("不可用"),
+                "the Ada card row is not marked unavailable: " +
+                adaDialog.DetailTextForTest(0));
+            Assert(adaDialog.DetailTextForTest(0).Contains("Ada"),
+                "the Ada card row names its architecture: " +
+                adaDialog.DetailTextForTest(0));
+        }
+
+        var mixed = new List<GpuReading>
+        {
+            ada[0],
+            new GpuReading
+            {
+                Index = 1, Uuid = "GPU-5070", Name = "NVIDIA GeForce RTX 5070 Ti",
+                MemoryTotalMib = 16303, ComputeCapability = 12.0
+            }
+        };
+        List<int> mixedAuto = GpuInfo.AutomaticCards(
+            new BasaltModelInfo { Valid = true, Architecture = "qwen4exp" }, mixed);
+        Assert(mixedAuto.Count == 2 && mixedAuto[0] == 1,
+            "Blackwell keeps the main slot when an Ada card is also present");
+
+        Assert(GpuInfo.ContextCapForVram(8188) == 8192 &&
+            GpuInfo.ContextCapForVram(12288) == 32768 &&
+            GpuInfo.ContextCapForVram(16303) == 32768 &&
+            GpuInfo.ContextCapForVram(24576) == 131072 &&
+            GpuInfo.ContextCapForVram(40960) == 0,
+            "context caps follow the card's VRAM");
+
+        // An 8 GB Ada card must get 8K/k8v4 out of a 1M preset, not 131K/nvfp4.
+        GpuInfo.VramOverrideMib = 8188;
+        try
+        {
+            string adaRoot = Path.Combine(root, "ada");
+            Directory.CreateDirectory(adaRoot);
+            string adaModel = CreateModel(Path.Combine(adaRoot, "models", "qwen.basalt"),
+                "qwen4exp", 1048576, true, true, true);
+            BasaltModelInfo adaInfo = BasaltModelInspector.Inspect(adaModel);
+            Assert(BasaltModelInspector.ClampContext(adaInfo, 1048576) == 8192,
+                "an 8 GB card clamps a 1M preset to 8K");
+            Assert(BasaltModelInspector.DefaultKv(adaInfo) == "k8v4",
+                "an 8 GB qwen4exp card defaults to the k8v4 paged KV");
+            Assert(BasaltModelInspector.CanUseKvResident(adaInfo, "k8v4"),
+                "k8v4 is the paged layout that runs with kv-resident");
+            Assert(SetupWizardForm.EnsureConfigs(adaRoot, adaModel, "qwen") == 7,
+                "8 GB presets are generated");
+            var adaDoc = LauncherConfig.Read(Path.Combine(adaRoot, "basalt_config_1m.json"));
+            var adaEntry = (Dictionary<string, object>)((IList)adaDoc["models"])[0];
+            var adaEngine = LauncherConfig.Section(adaDoc, "engine");
+            Assert(Convert.ToInt64(adaEntry["max-context"]) == 8192 &&
+                Equals(adaEntry["kv"], "k8v4") &&
+                Convert.ToInt64(adaEngine["kv-resident"]) ==
+                    BasaltModelInspector.MinKvResident(adaInfo),
+                "8 GB presets carry 8K, k8v4 and a 20K resident window");
+            string adaLaunch = LauncherConfig.ForLaunch(adaRoot, "basalt_config_1m.json",
+                adaModel, "qwen", 8081, false);
+            var adaLaunchDoc = LauncherConfig.Read(adaLaunch);
+            var adaLaunchEntry = (Dictionary<string, object>)((IList)adaLaunchDoc["models"])[0];
+            var adaLaunchEngine = LauncherConfig.Section(adaLaunchDoc, "engine");
+            Assert(Convert.ToInt64(adaLaunchEntry["max-context"]) == 8192 &&
+                Equals(adaLaunchEntry["kv"], "k8v4") &&
+                Convert.ToInt64(adaLaunchEngine["kv-resident"]) == 20480,
+                "the 8 GB launch document keeps 8K/k8v4/kv-resident 20480");
+        }
+        finally
+        {
+            GpuInfo.VramOverrideMib = 49152;
+        }
+
+        Assert(BasaltUpdateChecker.IsAdaTag("v0.7.2-ada.6") &&
+            !BasaltUpdateChecker.IsAdaTag("v0.7.3"),
+            "only -ada tags belong to this fork");
+        Assert(BasaltUpdateChecker.CompareVersions("v0.7.2-ada.6", "v0.7.2") == 0 &&
+            BasaltUpdateChecker.CompareVersions("v0.7.2-ada.7", "v0.7.2-ada.6") > 0 &&
+            BasaltUpdateChecker.CompareVersions("v0.7.3", "v0.7.2-ada.6") > 0,
+            "Ada build numbers compare inside the same upstream version");
+        bool refusedUpstream = false;
+        try
+        {
+            BasaltUpdater.Prepare("v0.7.3", null, root, null);
+        }
+        catch (InvalidOperationException)
+        {
+            refusedUpstream = true;
+        }
+        Assert(refusedUpstream, "an upstream Blackwell package is refused before download");
+
+        string writableTemp = RuntimeEnvironment.EnsureWritableTemp();
+        Assert(RuntimeEnvironment.IsWritableDirectory(writableTemp),
+            "the launcher always has a writable TEMP: " + writableTemp);
 
         Directory.CreateDirectory(root);
         string qwen = CreateModel(Path.Combine(root, "models", "qwen.basalt"),
@@ -2466,7 +2588,10 @@ internal static class RuntimeChecks
         }
         if (args.Length >= 4 && args[0] == "launch")
         {
-            Console.WriteLine(LauncherConfig.ForLaunch(args[1], args[2], args[3], "real", 8081, false));
+            string alias = args.Length >= 5 && !string.IsNullOrWhiteSpace(args[4])
+                ? args[4]
+                : Path.GetFileNameWithoutExtension(args[3]);
+            Console.WriteLine(LauncherConfig.ForLaunch(args[1], args[2], args[3], alias, 8081, false));
             return 0;
         }
         if (args.Length >= 3 && args[0] == "configs")
@@ -2486,6 +2611,10 @@ internal static class RuntimeChecks
         }
         string root = Path.Combine(Path.GetTempPath(), "basalt-check-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
+        // Config generation clamps context and picks a KV layout from the
+        // card's VRAM. Pin that to a 48 GB card so the suite's assertions stay
+        // machine-independent; the Ada-specific cases set their own value.
+        GpuInfo.VramOverrideMib = 49152;
         try
         {
             Configs(Path.Combine(root, "configs"));

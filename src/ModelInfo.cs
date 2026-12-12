@@ -401,7 +401,14 @@ namespace BasaltLauncher
             {
                 // Qwen4 is measured at int8; Qwen3.8 Flash-Next keeps the
                 // engine's fp16 default and trades VRAM for precision.
-                return IsFlashNext(info) ? "fp16" : "int8";
+                if (IsFlashNext(info)) return "fp16";
+                // Basalt-Ada's hybrid k8v4 paged KV is what lets a 35B-A3B
+                // expert pack run on an 8-16 GB Ada card: the cache pages
+                // through system RAM instead of evicting the experts. Above
+                // that the resident int8 layout is faster.
+                long vram = GpuInfo.PrimaryVramMib();
+                if (vram > 0 && vram < 16384) return "k8v4";
+                return "int8";
             }
             if (architecture == "deepseek41") return "fp8";      // DeepSeek refuses int8/fp16 defaults
             if (architecture == "qwen35" || architecture == "qwen35moe") return "fp16";
@@ -629,10 +636,10 @@ namespace BasaltLauncher
         internal static bool CanUseKvResident(BasaltModelInfo info, string kv)
         {
             if (!SupportsKvResident(info)) return false;
-            // k8v5 keeps each cell on one card but the engine does stream it
-            // with --kv-resident; the other packed layouts do not.
+            // k8v4 / k8v5 are the paged layouts the engine streams with
+            // --kv-resident; the other packed layouts (nvfp4, q4_0) do not.
             if (IsPackedKv(kv) &&
-                !string.Equals((kv ?? "").Trim(), "k8v5", StringComparison.OrdinalIgnoreCase))
+                !IsOne(kv, "k8v4", "k8v5"))
             {
                 return false;
             }
@@ -751,12 +758,21 @@ namespace BasaltLauncher
 
         internal static long ClampContext(BasaltModelInfo info, long requested)
         {
+            long value = requested;
             if (info != null && info.Valid && info.ContextLength > 0 &&
-                requested > info.ContextLength)
+                value > info.ContextLength)
             {
-                return info.ContextLength;
+                value = info.ContextLength;
             }
-            return requested;
+            // The presets are sized for 24 GB+ cards. Writing 128K into an
+            // 8 GB Ada machine pushes the expert tier to the SSD, so the
+            // generated config is clamped to what the card can hold.
+            long cap = GpuInfo.ContextCapMib();
+            if (cap > 0 && value > cap)
+            {
+                value = cap;
+            }
+            return value;
         }
 
         internal static string DescribeArchitecture(BasaltModelInfo info)
