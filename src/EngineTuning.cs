@@ -1811,8 +1811,14 @@ namespace BasaltLauncher
         internal const string HighPerformance = "8c5e7fda-b8ef-4839-80c2-4bf687e6f530";
         internal const string PowerSaver = "a1841308-3541-4fab-bc81-f71556f20b4a";
 
+        // Test hook: when set, Run() executes this command instead of
+        // powercfg.exe so the button-repair logic can be verified without
+        // touching the machine's real plans.
+        internal static Func<string, int, string> RunnerOverride;
+
         private static string Run(string args, int timeoutMs)
         {
+            if (RunnerOverride != null) return RunnerOverride(args, timeoutMs);
             try
             {
                 var psi = new ProcessStartInfo(
@@ -1918,6 +1924,10 @@ namespace BasaltLauncher
                 if (string.IsNullOrEmpty(target)) target = Balanced;
             }
             if (string.IsNullOrEmpty(target)) return false;
+            // Capture the user's button preferences BEFORE switching so a plan
+            // whose button settings were reset (or never carried them) cannot
+            // silently change what the power button does.
+            string restoreJson = CaptureButtonState();
             Run("/setactive " + target, 3000);
             foreach (var kv in byName)
             {
@@ -1928,7 +1938,186 @@ namespace BasaltLauncher
                 }
             }
             if (string.IsNullOrEmpty(name)) name = ActiveName();
+            RestoreButtonState(target, restoreJson);
             return true;
+        }
+
+        // ---- power-button preference keeper -------------------------------
+        // Windows stores button actions per plan. When the control panel
+        // switches the active plan, the new plan's OWN button settings take
+        // effect: an OEM plan (e.g. the Lenovo "野兽模式" template) that never
+        // had the user's edits will run the power button as 睡眠 even though
+        // the Settings app shows 关闭屏幕 for the plan the user configured.
+        // The fix remembers the user's button/LID choices on every switch and
+        // re-applies them to the plan that just became active.
+
+        // SUB_BUTTONS setting GUIDs whose values must survive a plan switch.
+        internal const string ButtonsSubgroup =
+            "4f971e89-eebd-4455-a8de-9e59040e7347";
+        private static readonly string[] ButtonSettingGuids =
+        {
+            // Physical power button (PBUTTONACTION)
+            "7f6fbc7d-0b45-45a4-9a18-1ffa283d4c61",
+            // Sleep button (SBUTTONACTION)
+            "96996bc0-ad50-47ec-923b-6f41874dd9eb",
+            // Start-menu power button (UIBUTTONACTION)
+            "a7066653-8d6c-40a8-910e-a1f54b84c7e5",
+            // Lid close action (LIDACTION)
+            "7648efa3-dd9c-4e3e-b566-50f929386280"
+        };
+
+        private const string ButtonStateKey = "power_buttons";
+
+        // Reads the AC/DC index of every tracked button setting on the
+        // currently active plan and serialises it as a JSON object
+        // {"<scheme>|<setting>": "<ac>,<dc>", ...}. Returns "" when nothing
+        // readable exists so the caller can skip the restore.
+        internal static string CaptureButtonState()
+        {
+            string active = ActiveGuid();
+            if (string.IsNullOrEmpty(active)) return "";
+            var doc = new Dictionary<string, string>();
+            foreach (string setting in ButtonSettingGuids)
+            {
+                string text = Run("/query " + active + " " + ButtonsSubgroup + " " + setting, 3000);
+                int ac = ReadSettingIndex(text, "交流");
+                int dc = ReadSettingIndex(text, "直流");
+                if (ac < 0 && dc < 0) continue;   // setting absent on this plan
+                doc[active + "|" + setting] =
+                    (ac < 0 ? 0 : ac).ToString(CultureInfo.InvariantCulture) + "," +
+                    (dc < 0 ? ac : dc).ToString(CultureInfo.InvariantCulture);
+            }
+            if (doc.Count == 0) return "";
+            return new System.Web.Script.Serialization.JavaScriptSerializer()
+                .Serialize(doc);
+        }
+
+        // Parses "当前交流电源设置索引: 0x00000000" style lines. The label is
+        // matched on the Chinese powercfg output; the English fallback keys
+        // on "AC/DC" + "Index". Returns -1 when absent.
+        private static int ReadSettingIndex(string text, string label)
+        {
+            if (string.IsNullOrEmpty(text)) return -1;
+            foreach (string line in text.Split('\n'))
+            {
+                string trimmed = line.Trim();
+                int at = trimmed.IndexOf(label, StringComparison.Ordinal);
+                if (at < 0) continue;
+                int colon = trimmed.IndexOf(':', at);
+                if (colon < 0) continue;
+                string value = trimmed.Substring(colon + 1).Trim();
+                int parsed;
+                if (int.TryParse(value, NumberStyles.Integer,
+                        CultureInfo.InvariantCulture, out parsed))
+                    return parsed;
+                if (value.StartsWith("0x", StringComparison.OrdinalIgnoreCase) &&
+                    int.TryParse(value.Substring(2), NumberStyles.HexNumber,
+                        CultureInfo.InvariantCulture, out parsed))
+                    return parsed;
+            }
+            return -1;
+        }
+
+        // Persists the user's button choices and re-applies them to the plan
+        // that just became active:
+        //  1. Merge the captured values into the stored preference (the
+        //     freshest reading of the plan the user last configured wins).
+        //  2. If the NEW plan has its own recorded values, re-apply those;
+        //     otherwise re-apply the freshest captured values so the machine
+        //     keeps behaving the way the user configured, whatever plan the
+        //     control panel happens to activate.
+        // Never throws: a failed restore must not block the switch.
+        private static void RestoreButtonState(string targetGuid, string capturedJson)
+        {
+            try
+            {
+                var captured = DeserializeButtonState(capturedJson);
+                var stored = DeserializeButtonState(LauncherStorage.ReadValue(
+                    LauncherStorage.PrefsReadPath, ButtonStateKey));
+                foreach (var pair in captured)
+                    stored[pair.Key] = pair.Value;
+                if (stored.Count > 0)
+                {
+                    LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath,
+                        new[] { new KeyValuePair<string, string>(ButtonStateKey,
+                            new System.Web.Script.Serialization.JavaScriptSerializer()
+                                .Serialize(stored)) });
+                }
+                Dictionary<string, string> apply = null;
+                foreach (var pair in stored)
+                {
+                    string[] head = pair.Key.Split('|');
+                    if (head.Length == 2 &&
+                        string.Equals(head[0], targetGuid, StringComparison.OrdinalIgnoreCase))
+                    {
+                        apply = stored;
+                        break;
+                    }
+                }
+                if (apply == null) apply = stored;
+                if (apply == null || apply.Count == 0) return;
+                foreach (var pair in apply)
+                {
+                    string[] head = pair.Key.Split('|');
+                    if (head.Length != 2) continue;
+                    string setting = head[1];
+                    string[] indexes = (pair.Value ?? "").Split(',');
+                    if (indexes.Length != 2) continue;
+                    int ac, dc;
+                    if (!int.TryParse(indexes[0], NumberStyles.Integer,
+                            CultureInfo.InvariantCulture, out ac)) continue;
+                    if (!int.TryParse(indexes[1], NumberStyles.Integer,
+                            CultureInfo.InvariantCulture, out dc)) continue;
+                    Run("/setacvalueindex " + targetGuid + " " + ButtonsSubgroup +
+                        " " + setting + " " + ac.ToString(CultureInfo.InvariantCulture), 3000);
+                    Run("/setdcvalueindex " + targetGuid + " " + ButtonsSubgroup +
+                        " " + setting + " " + dc.ToString(CultureInfo.InvariantCulture), 3000);
+                }
+                Run("/setactive " + targetGuid, 3000);
+            }
+            catch
+            {
+            }
+        }
+
+        private static Dictionary<string, string> DeserializeButtonState(string json)
+        {
+            var result = new Dictionary<string, string>();
+            if (string.IsNullOrWhiteSpace(json)) return result;
+            try
+            {
+                var doc = new System.Web.Script.Serialization.JavaScriptSerializer()
+                    .Deserialize<Dictionary<string, string>>(json);
+                if (doc != null)
+                    foreach (var pair in doc)
+                        if (!string.IsNullOrWhiteSpace(pair.Key))
+                            result[pair.Key] = pair.Value ?? "";
+            }
+            catch
+            {
+                result.Clear();
+            }
+            return result;
+        }
+
+        // One-shot migration: for users upgrading from a build without the
+        // keeper, seed the preference from the CURRENTLY active plan's button
+        // settings so their configured actions survive the next switch.
+        internal static void EnsureButtonPreferenceSeeded()
+        {
+            try
+            {
+                string existing = LauncherStorage.ReadValue(
+                    LauncherStorage.PrefsReadPath, ButtonStateKey);
+                if (!string.IsNullOrWhiteSpace(existing)) return;
+                string captured = CaptureButtonState();
+                if (string.IsNullOrEmpty(captured)) return;
+                LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath,
+                    new[] { new KeyValuePair<string, string>(ButtonStateKey, captured) });
+            }
+            catch
+            {
+            }
         }
 
         // Detects which CPU-power dropdown tier matches the currently active

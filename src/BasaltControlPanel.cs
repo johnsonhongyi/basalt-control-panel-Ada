@@ -281,6 +281,10 @@ namespace BasaltLauncher
             root = ResolveBasaltRoot();
             LoadPreferences();
             LoadAutoStopPreference();
+            // One-shot migration for builds without the button keeper: seed
+            // the stored power-button preference from the current plan so the
+            // user's configured actions survive the first plan switch.
+            PowerPlan.EnsureButtonPreferenceSeeded();
             Text = "Basalt 控制台";
 #if BASALT_GPU_SIMULATION
             Text = "Basalt 控制台 · GPU 模拟测试";

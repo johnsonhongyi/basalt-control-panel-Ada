@@ -1886,8 +1886,20 @@ namespace BasaltLauncher
             {
                 return;
             }
-            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
-            File.Copy(file, file + ".bak-" + stamp, false);
+            // The timestamp alone can collide when two backups land in the
+            // same millisecond (the test suite writes several configs in a
+            // row). Append a random suffix and overwrite on the rare clash
+            // so a duplicate never fails the whole undo.
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") +
+                "-" + Guid.NewGuid().ToString("N").Substring(0, 6);
+            try
+            {
+                File.Copy(file, file + ".bak-" + stamp, false);
+            }
+            catch (IOException)
+            {
+                File.Copy(file, file + ".bak-" + stamp, true);
+            }
         }
 
         private static void WriteUtf8(string file, string text)

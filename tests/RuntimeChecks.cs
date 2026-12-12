@@ -2568,6 +2568,146 @@ internal static class RuntimeChecks
         GpuInfo.LongContextMode = false;
     }
 
+    // Verifies the power-button preference keeper: switching the Windows
+    // power plan must not silently change what the power button does. The
+    // fake powercfg simulates an OEM plan whose button settings differ from
+    // the user's configured ones (the real "野兽模式" case: the Settings app
+    // shows 关闭屏幕 while the plan's own stored value runs 睡眠).
+    private static void PowerButtonKeeperChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+
+        // Fake machine state: two plans. "user" carries the configured
+        // button actions; "oem" is a template plan that never had them
+        // (its physical power button defaults to 睡眠 = index 0 on AC).
+        const string UserPlan = "11111111-1111-1111-1111-111111111111";
+        const string OemPlan = "22222222-2222-2222-2222-222222222222";
+        const string Pbutton = "7f6fbc7d-0b45-45a4-9a18-1ffa283d4c61";
+        var acValues = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+        {
+            { UserPlan + "|" + Pbutton, 0 }    // 关闭屏幕 on the user's plan
+        };
+        var dcValues = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+        {
+            { UserPlan + "|" + Pbutton, 0 }
+        };
+        string activePlan = UserPlan;
+        var calls = new List<string>();
+
+        Func<string, string> queryFor = arg =>
+        {
+            // "/query <scheme> <subgroup> <setting>"
+            string[] parts = (arg ?? "").Split(' ');
+            if (parts.Length < 4) return "";
+            string scheme = parts[1], setting = parts[3];
+            int ac, dc;
+            bool hasAc = acValues.TryGetValue(scheme + "|" + setting, out ac);
+            bool hasDc = dcValues.TryGetValue(scheme + "|" + setting, out dc);
+            if (!hasAc && !hasDc) return "";
+            if (!hasAc) ac = dc;
+            if (!hasDc) dc = ac;
+            return "    当前交流电源设置索引: 0x" + ac.ToString("X8") + "\r\n" +
+                   "    当前直流电源设置索引: 0x" + dc.ToString("X8") + "\r\n";
+        };
+
+        PowerPlan.RunnerOverride = (arg, timeoutMs) =>
+        {
+            calls.Add(arg);
+            string text = (arg ?? "").Trim();
+            if (text.StartsWith("/list", StringComparison.OrdinalIgnoreCase))
+            {
+                return "电源方案 GUID: " + UserPlan + "  (用户方案) * Active\r\n" +
+                       "电源方案 GUID: " + OemPlan + "  (野兽模式)\r\n";
+            }
+            if (text.StartsWith("/getactivescheme", StringComparison.OrdinalIgnoreCase))
+            {
+                string name = string.Equals(activePlan, UserPlan,
+                    StringComparison.OrdinalIgnoreCase) ? "用户方案" : "野兽模式";
+                return "电源方案 GUID: " + activePlan + "  (" + name + ")\r\n";
+            }
+            if (text.StartsWith("/query", StringComparison.OrdinalIgnoreCase))
+                return queryFor(text);
+            if (text.StartsWith("/setactive", StringComparison.OrdinalIgnoreCase))
+            {
+                activePlan = text.Substring("/setactive".Length).Trim();
+                return "";
+            }
+            if (text.StartsWith("/setacvalueindex", StringComparison.OrdinalIgnoreCase) ||
+                text.StartsWith("/setdcvalueindex", StringComparison.OrdinalIgnoreCase))
+            {
+                // "/setACValueIndex <scheme> <subgroup> <setting> <value>"
+                // Split yields [cmd, scheme, subgroup, setting, value] (5).
+                string[] parts = text.Split(' ');
+                if (parts.Length < 5) return "";
+                string scheme = parts[1], setting = parts[3];
+                int value;
+                if (!int.TryParse(parts[4],
+                        System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture, out value))
+                    return "";
+                var table = text.StartsWith("/setac", StringComparison.OrdinalIgnoreCase)
+                    ? acValues : dcValues;
+                table[scheme + "|" + setting] = value;
+                return "";
+            }
+            return "";
+        };
+
+        try
+        {
+            // Start from a clean preference so the migration seed is
+            // deterministic regardless of the host machine's state.
+            string prefs = LauncherStorage.PrefsWritePath;
+            LauncherStorage.UpdateValues(prefs, new[]
+            {
+                new KeyValuePair<string, string>("power_buttons", "")
+            });
+
+            // 1. One-shot migration seeds the preference from the live plan.
+            PowerPlan.EnsureButtonPreferenceSeeded();
+            string seeded = LauncherStorage.ReadValue(
+                LauncherStorage.PrefsReadPath, "power_buttons");
+            Assert(seeded.Contains(Pbutton),
+                "Button preference seeded from the active plan on first run");
+
+            // 2. Switch to the OEM plan: its own (wrong) button value must be
+            //    overwritten by the user's stored preference.
+            string appliedName;
+            bool applied = PowerPlan.Apply(1, out appliedName);
+            Assert(applied, "Power plan apply succeeds");
+            Assert(string.Equals(activePlan, OemPlan, StringComparison.OrdinalIgnoreCase),
+                "Apply activates the matched OEM plan");
+            int buttonAc;
+            Assert(acValues.TryGetValue(OemPlan + "|" + Pbutton, out buttonAc) &&
+                buttonAc == 0,
+                "Power button stays 关闭屏幕 (0) after switching to the OEM plan");
+            int buttonDc;
+            Assert(dcValues.TryGetValue(OemPlan + "|" + Pbutton, out buttonDc) &&
+                buttonDc == 0,
+                "Power button DC value also preserved on the OEM plan");
+
+            // 3. The switch persisted the merged preference.
+            string stored = LauncherStorage.ReadValue(
+                LauncherStorage.PrefsReadPath, "power_buttons");
+            Assert(stored.Contains(OemPlan + "|" + Pbutton) ||
+                stored.Contains(UserPlan + "|" + Pbutton),
+                "Button preference stored after the switch");
+
+            // 4. Capture/serialize round-trips through the JSON preference.
+            string captured = PowerPlan.CaptureButtonState();
+            Assert(captured.Contains(Pbutton),
+                "CaptureButtonState serialises the live button values");
+            var doc = new System.Web.Script.Serialization.JavaScriptSerializer()
+                .Deserialize<Dictionary<string, string>>(captured);
+            Assert(doc != null && doc.Count > 0,
+                "Captured button state deserialises as a JSON object");
+        }
+        finally
+        {
+            PowerPlan.RunnerOverride = null;
+        }
+    }
+
     // Verifies the reasoning knobs (reasoning-effort, thinking-loop-tokens,
     // thinking-max-codeblocks, reasoning-budget-tokens and answer-room) round-
     // trip through Save/Load, that the config schema stays authoritative even
@@ -3019,6 +3159,7 @@ internal static class RuntimeChecks
             ModelProfiles(Path.Combine(root, "profiles"));
             TuningSemantics(Path.Combine(root, "tuning"));
             GuidedPresetChecks(Path.Combine(root, "guided presets"));
+            PowerButtonKeeperChecks(Path.Combine(root, "power buttons"));
             ReasoningStrengthChecks(Path.Combine(root, "reasoning"));
             AgentPresetChecks(Path.Combine(root, "agent presets"));
             RepairAndCancelChecks(Path.Combine(root, "repair and cancel"));
