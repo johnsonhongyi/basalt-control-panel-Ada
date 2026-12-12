@@ -386,6 +386,17 @@ namespace BasaltLauncher
         internal static long VramOverrideMib = -1;
 
         /// <summary>
+        /// Long-context mode: let every preset write its full token count
+        /// instead of clamping it to what the card can hold entirely in VRAM.
+        /// The engine pages the KV tail out to pinned host RAM via kv-resident,
+        /// the same way other local front ends run 128K on an 8 GB card. It
+        /// costs decode speed (host-RAM bandwidth) but removes the 8K window
+        /// that rejects long prompts. Off by default so the Ada fast path is
+        /// unchanged; the control panel toggles and persists it.
+        /// </summary>
+        internal static bool LongContextMode = false;
+
+        /// <summary>
         /// Total VRAM of the largest usable card, used to keep generated
         /// configs inside what the machine can actually hold. Cached longer
         /// than the readings because it is queried from layout code.
@@ -425,7 +436,65 @@ namespace BasaltLauncher
         /// </summary>
         internal static long ContextCapMib()
         {
+            // Long-context mode drops the VRAM clamp (KV tail streams to
+            // pinned RAM), but must still respect PHYSICAL RAM: a 1M context
+            // needs ~30 GiB of KV on top of the expert copy and dies at load
+            // time ("RAM ran out loading"). Cap by RAM instead so changing
+            // the context chip outside the tuning dialog cannot recreate the
+            // crash. Returns 0 only when even 128K cannot be budgeted.
+            if (LongContextMode) return RamContextCap();
             return ContextCapForVram(PrimaryVramMib());
+        }
+
+        private static long? cachedRamGib;
+        private static long InstalledRamGib()
+        {
+            if (cachedRamGib.HasValue) return cachedRamGib.Value;
+            long detected = 16; // conservative fallback when WMI is unavailable
+            try
+            {
+                using (var searcher = new System.Management.ManagementObjectSearcher(
+                    "SELECT TotalPhysicalMemory FROM Win32_ComputerSystem"))
+                using (var collection = searcher.Get())
+                {
+                    foreach (System.Management.ManagementObject obj in collection)
+                    {
+                        using (obj)
+                        {
+                            ulong bytes = Convert.ToUInt64(obj["TotalPhysicalMemory"],
+                                CultureInfo.InvariantCulture);
+                            if (bytes > 0)
+                            {
+                                detected = (long)(bytes / (1024UL * 1024UL * 1024UL));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            cachedRamGib = detected;
+            return detected;
+        }
+
+        /// <summary>
+        /// Largest context preset the machine's RAM can boot with a paged KV
+        /// tail: RAM minus ~11 GiB expert copy minus ~3 GiB headroom, at a
+        /// conservative 64 KiB/token. On 32 GiB this is 256K; below 128K it
+        /// returns 0 (no usable cap, caller keeps its own behaviour).
+        /// </summary>
+        internal static long RamContextCap()
+        {
+            long ramGib = InstalledRamGib();
+            long kvBudgetMib = Math.Max(0, ramGib - 11 - 3) * 1024;
+            long tokens = kvBudgetMib * 1024 / 64;
+            long[] choices = SetupWizardForm.ContextTokens;
+            long best = 0;
+            for (int i = 0; i < choices.Length; i++)
+            {
+                if (tokens >= choices[i]) best = choices[i];
+            }
+            return best;
         }
 
         /// <summary>

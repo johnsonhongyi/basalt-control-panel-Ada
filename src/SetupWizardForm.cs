@@ -1067,11 +1067,27 @@ namespace BasaltLauncher
                 {
                     if (dialog.ShowDialog(this) == DialogResult.OK)
                     {
+                        // A guided preset picks a context that fits physical
+                        // RAM. Move the global context chip so the config the
+                        // wizard regenerates matches the parameters we saved.
+                        int wanted = dialog.RequestedContextIndex;
+                        if (wanted >= 0 && wanted < ContextLabels.Length &&
+                            wanted != selectedContext)
+                        {
+                            selectedContext = wanted;
+                            SelectedContextIndex = wanted;
+                        }
                         TuningChanged = true;
                         if (envNoteLabel != null)
                         {
-                            envNoteLabel.Text = UiLanguage.T("性能参数已保存，重启服务后生效",
+                            string note = UiLanguage.T("性能参数已保存，重启服务后生效",
                                 "Settings saved; restart the service.");
+                            if (!string.IsNullOrEmpty(dialog.AppliedPowerPlan))
+                            {
+                                note += " · " + UiLanguage.T("电源模式", "Power plan") + " " +
+                                    dialog.AppliedPowerPlan;
+                            }
+                            envNoteLabel.Text = note;
                             envNoteLabel.ForeColor = Color.FromArgb(78, 211, 154);
                         }
                     }

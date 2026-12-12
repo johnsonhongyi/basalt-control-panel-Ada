@@ -6154,6 +6154,15 @@ namespace BasaltLauncher
                         string value = line.Substring("language=".Length).Trim();
                         UiLanguage.English = value.Equals("en", StringComparison.OrdinalIgnoreCase);
                     }
+                    else if (line.StartsWith("long_context=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Long-context mode writes the full preset token count
+                        // and pages the KV tail to pinned RAM instead of
+                        // clamping to the card's VRAM. Default stays off.
+                        string value = line.Substring("long_context=".Length).Trim();
+                        GpuInfo.LongContextMode = value == "1" ||
+                            value.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    }
                     else if (line.StartsWith("server_port=", StringComparison.OrdinalIgnoreCase))
                     {
                         int savedPort;
@@ -6484,6 +6493,8 @@ namespace BasaltLauncher
                     protectedKey));
                 values.Add(new KeyValuePair<string, string>("language",
                     UiLanguage.English ? "en" : "zh"));
+                values.Add(new KeyValuePair<string, string>("long_context",
+                    GpuInfo.LongContextMode ? "1" : "0"));
                 values.Add(new KeyValuePair<string, string>("server_port",
                     ServerEndpoint.Port.ToString(CultureInfo.InvariantCulture)));
                 values.Add(new KeyValuePair<string, string>("gpu_cards",
