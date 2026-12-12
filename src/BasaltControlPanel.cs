@@ -7022,7 +7022,7 @@ namespace BasaltLauncher
             currentModel = model;
             this.apiKey = string.IsNullOrWhiteSpace(apiKey) ? "local" : apiKey.Trim();
             Text = "Agent 配置";
-            ClientSize = new Size(480, 360);
+            ClientSize = new Size(480, 470);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -7090,12 +7090,17 @@ namespace BasaltLauncher
             presetTitle.Text = "一键接入";
             Controls.Add(presetTitle);
 
-            AddPresetCard(AgentPresetKind.DeepSeekHarness, "DeepSeek Harness", 20, 212);
-            AddPresetCard(AgentPresetKind.WorkBuddy, "WorkBuddy", 248, 212);
+            // Two rows of two cards: the second row holds the clients whose
+            // config files the console can write directly (Codex writes
+            // ~/.codex/config.toml, Antigravity writes ~/.gemini/config).
+            AddPresetCard(AgentPresetKind.DeepSeekHarness, "DeepSeek Harness", 20, 212, 202);
+            AddPresetCard(AgentPresetKind.WorkBuddy, "WorkBuddy", 248, 212, 202);
+            AddPresetCard(AgentPresetKind.Codex, "Codex", 20, 298, 212);
+            AddPresetCard(AgentPresetKind.Antigravity, "Antigravity", 248, 298, 212);
 
             var note = new Label();
             note.AutoSize = false;
-            note.Location = new Point(20, 296);
+            note.Location = new Point(20, 406);
             note.Size = new Size(440, 16);
             note.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
             note.ForeColor = Color.FromArgb(106, 118, 132);
@@ -7105,7 +7110,7 @@ namespace BasaltLauncher
 
             var close = new Button();
             close.Text = "关闭";
-            close.Location = new Point(384, 318);
+            close.Location = new Point(384, 428);
             close.Size = new Size(76, 28);
             close.Font = new Font("Microsoft YaHei UI", 8F, FontStyle.Regular, GraphicsUnit.Point);
             close.FlatStyle = FlatStyle.Flat;
@@ -7139,7 +7144,7 @@ namespace BasaltLauncher
 
             copyStatus = new Label();
             copyStatus.AutoSize = false;
-            copyStatus.Location = new Point(20, 338);
+            copyStatus.Location = new Point(20, 448);
             copyStatus.Size = new Size(440, 16);
             copyStatus.Font = new Font("Microsoft YaHei UI", 7.2F, FontStyle.Regular, GraphicsUnit.Point);
             copyStatus.ForeColor = Color.FromArgb(78, 211, 154);
@@ -7162,10 +7167,10 @@ namespace BasaltLauncher
             SyncButtonBackgrounds(this);
         }
 
-        private void AddPresetCard(AgentPresetKind kind, string titleText, int x, int width)
+        private void AddPresetCard(AgentPresetKind kind, string titleText, int x, int y, int width)
         {
             var card = new CardPanel();
-            card.Location = new Point(x, 202);
+            card.Location = new Point(x, y);
             card.Size = new Size(width, 88);
             card.BackColor = Color.FromArgb(18, 24, 32);
             card.BorderColor = Color.FromArgb(40, 51, 63);

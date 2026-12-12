@@ -15,7 +15,9 @@ namespace BasaltLauncher
     {
         DeepSeekHarness,
         Qoder,
-        WorkBuddy
+        WorkBuddy,
+        Codex,
+        Antigravity
     }
 
     internal sealed class AgentPresetInfo
@@ -57,6 +59,41 @@ namespace BasaltLauncher
             get { return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); }
         }
 
+        // Codex reads ~/.codex/config.toml; the CODEX_HOME environment
+        // variable overrides it, exactly like DSH_HOME does for DSH.
+        private static string CodexHome
+        {
+            get
+            {
+                string configured = Environment.GetEnvironmentVariable("CODEX_HOME");
+                return string.IsNullOrWhiteSpace(configured)
+                    ? Path.Combine(Home, ".codex")
+                    : configured;
+            }
+        }
+
+        // Antigravity keeps its agent config under ~/.gemini/config.
+        private static string AntigravityHome
+        {
+            get
+            {
+                string configured = Environment.GetEnvironmentVariable("ANTIGRAVITY_HOME");
+                return string.IsNullOrWhiteSpace(configured)
+                    ? Path.Combine(Home, ".gemini")
+                    : configured;
+            }
+        }
+
+        private static string CodexConfig()
+        {
+            return Path.Combine(CodexHome, "config.toml");
+        }
+
+        private static string AntigravityConfig()
+        {
+            return Path.Combine(AntigravityHome, "config", "config.json");
+        }
+
         private static string DshHome
         {
             get
@@ -74,6 +111,8 @@ namespace BasaltLauncher
             {
                 case AgentPresetKind.DeepSeekHarness: return "DeepSeek Harness";
                 case AgentPresetKind.Qoder: return "Qoder";
+                case AgentPresetKind.Codex: return "Codex";
+                case AgentPresetKind.Antigravity: return "Antigravity";
                 default: return "WorkBuddy";
             }
         }
@@ -103,6 +142,32 @@ namespace BasaltLauncher
                     info.Ready = info.Installed;
                     info.State = info.Installed ? "已安装" : "未安装";
                     info.Detail = info.Installed ? "打开并复制配置" : "请先安装软件";
+                    break;
+                }
+                case AgentPresetKind.Codex:
+                {
+                    string config = CodexConfig();
+                    info.Installed = Directory.Exists(CodexHome) ||
+                                     FindShortcut("Codex") != null;
+                    info.HasBasalt = IsCodexBasaltPresent(config);
+                    info.Ready = IsCodexConfigured(config);
+                    info.State = info.Ready ? "已配置" : (info.HasBasalt ? "待更新" : "未配置");
+                    info.Detail = info.Ready
+                        ? "已指向本机 Basalt"
+                        : (info.HasBasalt ? "Basalt 端口/模型待更新" : "尚未写入 Basalt 配置");
+                    break;
+                }
+                case AgentPresetKind.Antigravity:
+                {
+                    string config = AntigravityConfig();
+                    info.Installed = Directory.Exists(AntigravityHome) ||
+                                     FindShortcut("Antigravity") != null;
+                    info.HasBasalt = IsAntigravityBasaltPresent(config);
+                    info.Ready = IsAntigravityConfigured(config);
+                    info.State = info.Ready ? "已配置" : (info.HasBasalt ? "待更新" : "未配置");
+                    info.Detail = info.Ready
+                        ? "已指向本机 Basalt"
+                        : (info.HasBasalt ? "Basalt 端口/模型待更新" : "尚未写入 Basalt 配置");
                     break;
                 }
                 default:
@@ -135,6 +200,10 @@ namespace BasaltLauncher
                         return ConfigureDsh(baseUrl, apiKey, model);
                     case AgentPresetKind.WorkBuddy:
                         return ConfigureWorkBuddy(baseUrl, apiKey, model);
+                    case AgentPresetKind.Codex:
+                        return ConfigureCodex(baseUrl, apiKey, model);
+                    case AgentPresetKind.Antigravity:
+                        return ConfigureAntigravity(baseUrl, apiKey, model);
                     default:
                         return PrepareQoder(baseUrl, apiKey, model);
                 }
@@ -159,6 +228,10 @@ namespace BasaltLauncher
                         return UndoDsh();
                     case AgentPresetKind.WorkBuddy:
                         return UndoWorkBuddy();
+                    case AgentPresetKind.Codex:
+                        return UndoCodex();
+                    case AgentPresetKind.Antigravity:
+                        return UndoAntigravity();
                     default:
                         return new AgentPresetOutcome
                         {
@@ -213,6 +286,8 @@ namespace BasaltLauncher
 
             RetargetFile(FindDshConfig(), oldPort, newPort);
             RetargetWorkBuddy(Path.Combine(Home, ".workbuddy", "models.json"), oldPort, newPort);
+            RetargetCodex(CodexConfig(), oldPort, newPort);
+            RetargetAntigravity(AntigravityConfig(), oldPort, newPort);
         }
 
         private static void RetargetWorkBuddy(string file, int oldPort, int newPort)
@@ -1222,6 +1297,576 @@ namespace BasaltLauncher
             {
                 Applied = true,
                 Message = "已取消接入，重启软件后生效。"
+            };
+        }
+
+        // -----------------------------------------------------------------
+        // Codex (~/.codex/config.toml)
+        // -----------------------------------------------------------------
+
+        // The Basalt server serves /v1/chat/completions and /v1/responses on
+        // the same port, so wire_api = "chat" is the safest choice for the
+        // OpenAI-compatible endpoint. The bearer token is inlined because
+        // the console has no shell to export an env_key for.
+        private const string CodexProviderId = "basalt";
+
+        private static AgentPresetOutcome ConfigureCodex(string baseUrl, string apiKey, string model)
+        {
+            string config = CodexConfig();
+            if (config == null || !Directory.Exists(CodexHome))
+            {
+                if (!Directory.Exists(CodexHome) && FindShortcut("Codex") == null)
+                {
+                    return NotInstalled("Codex");
+                }
+                return new AgentPresetOutcome
+                {
+                    Applied = false,
+                    Message = "Codex 还没生成配置，请先启动一次软件再试。"
+                };
+            }
+
+            string original = File.Exists(config) ? File.ReadAllText(config) : "";
+            string updated = PatchCodexTopLevel(original, model);
+            updated = PatchCodexProvider(updated, baseUrl, apiKey);
+            if (!Regex.IsMatch(updated, @"(?m)^\[model_providers\.basalt\]\s*$"))
+            {
+                return new AgentPresetOutcome
+                {
+                    Applied = false,
+                    Message = "Codex 的 config.toml 无法自动写入，请检查文件是否被占用。"
+                };
+            }
+            if (File.Exists(config))
+            {
+                Backup(config);
+            }
+            else
+            {
+                Directory.CreateDirectory(CodexHome);
+            }
+            WriteUtf8(config, updated);
+
+            return new AgentPresetOutcome
+            {
+                Applied = true,
+                Message = "Codex 已配置：模型与思考强度已指向本机 Basalt；重启 Codex 后生效。"
+            };
+        }
+
+        // Rewrites the top-level model / model_provider / model_reasoning_effort
+        // keys in place; appends them when missing. Values are TOML strings,
+        // so quotes are escaped.
+        private static string PatchCodexTopLevel(string text, string model)
+        {
+            string normalized = (text ?? "").Replace("\r\n", "\n");
+            normalized = SetCodexTopLevelKey(normalized, "model", model);
+            normalized = SetCodexTopLevelKey(normalized, "model_provider", CodexProviderId);
+            normalized = SetCodexTopLevelKey(normalized, "model_reasoning_effort", "high");
+            return normalized;
+        }
+
+        private static string SetCodexTopLevelKey(string text, string key, string value)
+        {
+            string line = key + " = " + TomlString(value);
+            Match match = Regex.Match(text,
+                @"(?m)^[ \t]*" + Regex.Escape(key) + @"[ \t]*=[^\r\n]*$");
+            if (!match.Success)
+            {
+                // Prepend before the first table header so the key stays at
+                // the document root.
+                Match header = Regex.Match(text, @"(?m)^\[[^\]]+\][^\r\n]*$");
+                if (header.Success)
+                {
+                    return text.Substring(0, header.Index) + line + "\n" +
+                           text.Substring(header.Index);
+                }
+                return text.TrimEnd('\n') + (text.Trim().Length == 0 ? "" : "\n") + line + "\n";
+            }
+            return text.Substring(0, match.Index) + line +
+                   text.Substring(match.Index + match.Length);
+        }
+
+        private static string PatchCodexProvider(string text, string baseUrl, string apiKey)
+        {
+            string normalized = (text ?? "").Replace("\r\n", "\n");
+            string block = BuildCodexProviderBlock(baseUrl, apiKey);
+            Match table = Regex.Match(normalized,
+                @"(?m)^\[model_providers\.basalt\][^\r\n]*$");
+            if (table.Success)
+            {
+                int start = table.Index;
+                int end = FindTomlTableEnd(normalized, table.Index);
+                return normalized.Substring(0, start) + block +
+                       (end < normalized.Length ? "\n" : "") + normalized.Substring(end);
+            }
+            // Append at the end of the document: a trailing table never
+            // disturbs the keys above it.
+            return normalized.TrimEnd('\n') + "\n\n" + block + "\n";
+        }
+
+        private static string BuildCodexProviderBlock(string baseUrl, string apiKey)
+        {
+            string key = string.IsNullOrWhiteSpace(apiKey) ? "local" : apiKey.Trim();
+            return "[model_providers." + CodexProviderId + "]\n" +
+                   "name = \"Basalt (local)\"\n" +
+                   "base_url = " + TomlString(baseUrl) + "\n" +
+                   "wire_api = \"chat\"\n" +
+                   "experimental_bearer_token = " + TomlString(key) + "\n";
+        }
+
+        // Finds the end of the [model_providers.basalt] table: the next table
+        // header at column 0, or the end of the document.
+        private static int FindTomlTableEnd(string text, int tableIndex)
+        {
+            Match next = Regex.Match(text.Substring(tableIndex + 1),
+                @"(?m)^\[[^\]]+\][^\r\n]*$");
+            return next.Success ? tableIndex + 1 + next.Index : text.Length;
+        }
+
+        private static string TomlString(string value)
+        {
+            return "\"" + (value ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+        }
+
+        private static bool IsCodexBasaltPresent(string config)
+        {
+            if (string.IsNullOrWhiteSpace(config) || !File.Exists(config))
+            {
+                return false;
+            }
+            try
+            {
+                string text = File.ReadAllText(config);
+                if (Regex.IsMatch(text, @"(?m)^\[model_providers\.basalt\]\s*$"))
+                {
+                    return true;
+                }
+                Match provider = Regex.Match(text,
+                    @"(?m)^[ \t]*model_provider[ \t]*=[ \t]*""basalt""[ \t]*$");
+                return provider.Success;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsCodexConfigured(string config)
+        {
+            if (string.IsNullOrWhiteSpace(config) || !File.Exists(config))
+            {
+                return false;
+            }
+            try
+            {
+                string text = File.ReadAllText(config);
+                Match model = Regex.Match(text,
+                    @"(?m)^[ \t]*model[ \t]*=[ \t]*""[^""]+""[ \t]*$");
+                Match provider = Regex.Match(text,
+                    @"(?m)^[ \t]*model_provider[ \t]*=[ \t]*""basalt""[ \t]*$");
+                Match effort = Regex.Match(text,
+                    @"(?m)^[ \t]*model_reasoning_effort[ \t]*=[ \t]*""[^""]+""[ \t]*$");
+                if (!model.Success || !provider.Success || !effort.Success)
+                {
+                    return false;
+                }
+                Match table = Regex.Match(text, @"(?m)^\[model_providers\.basalt\][^\r\n]*$");
+                if (!table.Success)
+                {
+                    return false;
+                }
+                string block = text.Substring(table.Index,
+                    FindTomlTableEnd(text, table.Index) - table.Index);
+                bool hasUrl = Regex.IsMatch(block,
+                    @"(?im)^[ \t]*base_url[ \t]*=[ \t]*""https?://(?:127\.0\.0\.1|localhost):" +
+                    ServerEndpoint.Port + @"(?:[/""]|$)");
+                bool hasWire = Regex.IsMatch(block,
+                    @"(?im)^[ \t]*wire_api[ \t]*=[ \t]*""chat""[ \t]*$");
+                return hasUrl && hasWire;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void RetargetCodex(string file, int oldPort, int newPort)
+        {
+            RetargetFile(file, oldPort, newPort);
+        }
+
+        private static AgentPresetOutcome UndoCodex()
+        {
+            string config = CodexConfig();
+            if (config == null || !File.Exists(config))
+            {
+                return new AgentPresetOutcome
+                {
+                    Applied = false,
+                    Message = "没有找到 Codex 配置，未做修改。"
+                };
+            }
+
+            string original = File.ReadAllText(config);
+            string text = original.Replace("\r\n", "\n");
+            bool changed = false;
+
+            Match table = Regex.Match(text, @"(?m)^\[model_providers\.basalt\][^\r\n]*$");
+            if (table.Success)
+            {
+                int start = table.Index;
+                int end = FindTomlTableEnd(text, table.Index);
+                string before = text.Substring(0, start).TrimEnd('\n');
+                string after = end < text.Length ? text.Substring(end).TrimStart('\n') : "";
+                text = before;
+                if (before.Length > 0 && after.Length > 0)
+                {
+                    text += "\n";
+                }
+                text += after;
+                changed = true;
+            }
+
+            // Drop the top-level keys we wrote; keep any pre-existing model
+            // selection only when it did not point at Basalt.
+            Match provider = Regex.Match(text,
+                @"(?m)^[ \t]*model_provider[ \t]*=[ \t]*""basalt""[ \t]*$\n?");
+            if (provider.Success)
+            {
+                text = text.Remove(provider.Index, provider.Length);
+                changed = true;
+            }
+            Match effort = Regex.Match(text,
+                @"(?m)^[ \t]*model_reasoning_effort[ \t]*=[ \t]*""[^""]*""[ \t]*$\n?");
+            if (effort.Success)
+            {
+                text = text.Remove(effort.Index, effort.Length);
+                changed = true;
+            }
+
+            if (!changed)
+            {
+                return new AgentPresetOutcome
+                {
+                    Applied = false,
+                    Message = "当前没有可取消的 Basalt 接入。"
+                };
+            }
+
+            Backup(config);
+            WriteUtf8(config, text.TrimEnd('\n') + "\n");
+            return new AgentPresetOutcome
+            {
+                Applied = true,
+                Message = "已取消接入，重启 Codex 后生效。"
+            };
+        }
+
+        // -----------------------------------------------------------------
+        // Antigravity (~/.gemini/config/config.json)
+        // -----------------------------------------------------------------
+
+        private static AgentPresetOutcome ConfigureAntigravity(string baseUrl, string apiKey, string model)
+        {
+            string config = AntigravityConfig();
+            string root = AntigravityHome;
+            if (!Directory.Exists(root) && FindShortcut("Antigravity") == null)
+            {
+                return NotInstalled("Antigravity");
+            }
+            if (!Directory.Exists(Path.Combine(root, "config")))
+            {
+                if (FindShortcut("Antigravity") == null)
+                {
+                    return NotInstalled("Antigravity");
+                }
+                return new AgentPresetOutcome
+                {
+                    Applied = false,
+                    Message = "Antigravity 还没生成配置，请先启动一次软件再试。"
+                };
+            }
+
+            var serializer = new JavaScriptSerializer();
+            Dictionary<string, object> doc;
+            if (File.Exists(config))
+            {
+                object parsed = serializer.DeserializeObject(File.ReadAllText(config));
+                doc = parsed as Dictionary<string, object>;
+                if (doc == null)
+                {
+                    return new AgentPresetOutcome
+                    {
+                        Applied = false,
+                        Message = "Antigravity 配置格式异常，未修改原文件。"
+                    };
+                }
+            }
+            else
+            {
+                doc = new Dictionary<string, object>();
+            }
+
+            var userSettings = doc.ContainsKey("userSettings")
+                ? doc["userSettings"] as Dictionary<string, object>
+                : null;
+            if (userSettings == null)
+            {
+                userSettings = new Dictionary<string, object>();
+                doc["userSettings"] = userSettings;
+            }
+            userSettings["modelProvider"] = CodexProviderId;
+
+            var models = new ArrayList();
+            var existing = userSettings.ContainsKey("basaltModels")
+                ? userSettings["basaltModels"] as IList
+                : null;
+            if (existing != null)
+            {
+                foreach (object item in existing)
+                {
+                    models.Add(item);
+                }
+            }
+
+            Dictionary<string, object> target = null;
+            foreach (object item in models)
+            {
+                var entry = item as Dictionary<string, object>;
+                if (entry == null)
+                {
+                    continue;
+                }
+                string id = entry.ContainsKey("id") ? Convert.ToString(entry["id"]) : "";
+                if (string.Equals(id, model, StringComparison.OrdinalIgnoreCase))
+                {
+                    target = entry;
+                    break;
+                }
+            }
+            if (target == null)
+            {
+                target = new Dictionary<string, object>();
+                models.Add(target);
+            }
+            target["id"] = model;
+            target["name"] = model;
+            target["baseUrl"] = baseUrl;
+            target["apiKey"] = string.IsNullOrWhiteSpace(apiKey) ? "local" : apiKey.Trim();
+            target["reasoningEffort"] = "high";
+            target["supportsImages"] = true;
+            target["supportsReasoning"] = true;
+            userSettings["basaltModels"] = models;
+
+            if (File.Exists(config))
+            {
+                Backup(config);
+            }
+            else
+            {
+                Directory.CreateDirectory(Path.Combine(root, "config"));
+            }
+            WriteUtf8(config, serializer.Serialize(doc));
+
+            return new AgentPresetOutcome
+            {
+                Applied = true,
+                Message = "Antigravity 已配置：模型与思考强度已指向本机 Basalt；重启 Antigravity 后生效。"
+            };
+        }
+
+        private static bool IsAntigravityBasaltPresent(string config)
+        {
+            if (string.IsNullOrWhiteSpace(config) || !File.Exists(config))
+            {
+                return false;
+            }
+            try
+            {
+                object parsed = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(config));
+                var doc = parsed as Dictionary<string, object>;
+                if (doc == null)
+                {
+                    return false;
+                }
+                var userSettings = doc.ContainsKey("userSettings")
+                    ? doc["userSettings"] as Dictionary<string, object>
+                    : null;
+                if (userSettings == null)
+                {
+                    return false;
+                }
+                string provider = userSettings.ContainsKey("modelProvider")
+                    ? Convert.ToString(userSettings["modelProvider"])
+                    : "";
+                if (string.Equals(provider, CodexProviderId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+                var models = userSettings.ContainsKey("basaltModels")
+                    ? userSettings["basaltModels"] as IList
+                    : null;
+                return models != null && models.Count > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsAntigravityConfigured(string config)
+        {
+            if (string.IsNullOrWhiteSpace(config) || !File.Exists(config))
+            {
+                return false;
+            }
+            try
+            {
+                object parsed = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(config));
+                var doc = parsed as Dictionary<string, object>;
+                if (doc == null)
+                {
+                    return false;
+                }
+                var userSettings = doc.ContainsKey("userSettings")
+                    ? doc["userSettings"] as Dictionary<string, object>
+                    : null;
+                if (userSettings == null)
+                {
+                    return false;
+                }
+                string provider = userSettings.ContainsKey("modelProvider")
+                    ? Convert.ToString(userSettings["modelProvider"])
+                    : "";
+                if (!string.Equals(provider, CodexProviderId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                var models = userSettings.ContainsKey("basaltModels")
+                    ? userSettings["basaltModels"] as IList
+                    : null;
+                if (models == null || models.Count == 0)
+                {
+                    return false;
+                }
+                foreach (object item in models)
+                {
+                    var entry = item as Dictionary<string, object>;
+                    if (entry == null)
+                    {
+                        continue;
+                    }
+                    string url = entry.ContainsKey("baseUrl") ? Convert.ToString(entry["baseUrl"]) : "";
+                    if (!IsCurrentBasaltUrl(url))
+                    {
+                        continue;
+                    }
+                    bool images = false;
+                    bool reasoning = false;
+                    try
+                    {
+                        if (entry.ContainsKey("supportsImages"))
+                        {
+                            images = Convert.ToBoolean(entry["supportsImages"]);
+                        }
+                        if (entry.ContainsKey("supportsReasoning"))
+                        {
+                            reasoning = Convert.ToBoolean(entry["supportsReasoning"]);
+                        }
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+                    string effort = entry.ContainsKey("reasoningEffort")
+                        ? Convert.ToString(entry["reasoningEffort"])
+                        : "";
+                    return images && reasoning && effort.Length > 0;
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void RetargetAntigravity(string file, int oldPort, int newPort)
+        {
+            if (string.IsNullOrWhiteSpace(file) || !File.Exists(file))
+            {
+                return;
+            }
+            try
+            {
+                object parsed = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(file));
+                if (!(parsed is Dictionary<string, object>))
+                {
+                    return;
+                }
+            }
+            catch
+            {
+                return;
+            }
+            RetargetFile(file, oldPort, newPort);
+        }
+
+        private static AgentPresetOutcome UndoAntigravity()
+        {
+            string config = AntigravityConfig();
+            if (!File.Exists(config))
+            {
+                return new AgentPresetOutcome
+                {
+                    Applied = false,
+                    Message = "没有找到 Antigravity 配置，未做修改。"
+                };
+            }
+
+            var serializer = new JavaScriptSerializer();
+            object parsed = serializer.DeserializeObject(File.ReadAllText(config));
+            var doc = parsed as Dictionary<string, object>;
+            if (doc == null)
+            {
+                return new AgentPresetOutcome
+                {
+                    Applied = false,
+                    Message = "Antigravity 配置格式异常，未做修改。"
+                };
+            }
+            var userSettings = doc.ContainsKey("userSettings")
+                ? doc["userSettings"] as Dictionary<string, object>
+                : null;
+            if (userSettings == null ||
+                (!userSettings.ContainsKey("modelProvider") && !userSettings.ContainsKey("basaltModels")))
+            {
+                return new AgentPresetOutcome
+                {
+                    Applied = false,
+                    Message = "当前没有可取消的 Basalt 接入。"
+                };
+            }
+
+            string provider = userSettings.ContainsKey("modelProvider")
+                ? Convert.ToString(userSettings["modelProvider"])
+                : "";
+            if (string.Equals(provider, CodexProviderId, StringComparison.OrdinalIgnoreCase))
+            {
+                userSettings.Remove("modelProvider");
+            }
+            if (userSettings.ContainsKey("basaltModels"))
+            {
+                userSettings.Remove("basaltModels");
+            }
+
+            Backup(config);
+            WriteUtf8(config, serializer.Serialize(doc));
+            return new AgentPresetOutcome
+            {
+                Applied = true,
+                Message = "已取消接入，重启 Antigravity 后生效。"
             };
         }
 
