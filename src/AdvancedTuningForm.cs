@@ -82,14 +82,25 @@ namespace BasaltLauncher
         public int ConversationCacheMibValue;
         public int ConversationCacheDiskMibValue;
 
+        // Guided preset chosen on the "引导" tab; -1 means the advanced values
+        // below are authoritative. When set, the parent EngineTuningForm
+        // re-applies the full goal x power preset after this dialog closes.
+        public int PresetGoal = -1;
+        public int PresetPower = -1;
+
         public AdvancedTuningForm(BasaltModelInfo info, string drafter,
             int draftExperts, int mtpMaxT, int mtpWindow, bool residentExperts,
             int adaptSwaps, int residentBudgetGib, string pleIo, int pleInflight,
             int conversationCacheMib, int conversationCacheDiskMib,
             bool dmtpSupported = true, string root = null,
-            int poolWorkers = -1, int slots = -1, int minFreeMib = -1)
+            int poolWorkers = -1, int slots = -1, int minFreeMib = -1,
+            int presetGoal = -1, int presetPower = -1)
         {
             this.info = info;
+            // Seed the guided tab from the parent's live alignment so its
+            // dropdowns open on the current goal/power instead of a placeholder.
+            PresetGoal = presetGoal;
+            PresetPower = presetPower;
             PoolWorkersValue = poolWorkers;
             ConversationSlotsValue = slots;
             ConversationMinFreeMibValue = minFreeMib;
@@ -222,6 +233,11 @@ namespace BasaltLauncher
                 UiLanguage.T("按分类调整高级参数；仅显示当前模型支持的项。",
                     "Advanced tuning by category; only flags this model supports."),
                 20, 38, 430, 18, 7.2F, Color.FromArgb(126, 139, 153), false);
+
+            // Guided presets live on the first tab so the "advanced" page also
+            // exposes the adaptive 1/2/3 goals and CPU power tier, not just raw
+            // switches. Selecting one fills every parameter via the parent.
+            AddPage(UiLanguage.T("引导方案", "Guided"), BuildGuidedPage);
 
             if (supportsDrafterChoice || supportsDraftExperts ||
                 supportsMtpMaxT || supportsMtpWindow)
@@ -383,6 +399,54 @@ namespace BasaltLauncher
                     : Color.FromArgb(190, 200, 211);
                 tab.Invalidate();
             }
+        }
+
+        private void BuildGuidedPage(Panel page)
+        {
+            string[] goals = EngineTuningForm.PresetLabels();
+            string[] powers = EngineTuningForm.CpuPowerShortLabels();
+
+            // Power: align with the machine's CURRENT Windows power plan, so
+            // the dropdown reflects reality instead of a stale default. An
+            // unknown plan falls back to the parent's value. The plan NAME is
+            // surfaced in the wide subtitle, not the narrow dropdown, so the
+            // dropdown text stays within its width budget.
+            int power = PresetPower >= 0 ? PresetPower : 1;
+            int activeTier = PowerPlan.ActiveTier();
+            string powerPlanName = PowerPlan.ActiveName();
+            if (activeTier >= 0) power = activeTier;
+
+            AddLabel(page,
+                UiLanguage.T("选好目标与功耗后点“确定”，自动填入全部参数并切换上下文。",
+                    "Pick a goal and power tier, then OK to fill all parameters and switch context.")
+                + (string.IsNullOrEmpty(powerPlanName) ? "" :
+                    " · " + UiLanguage.T("当前电源模式", "current power plan") +
+                    " " + powerPlanName),
+                0, 2, 434, 18, 7.4F, Color.FromArgb(126, 139, 153), false);
+
+            // Goal: show the currently aligned goal, or an explicit "current
+            // settings" placeholder when nothing is aligned. PresetGoal stays
+            // -1 until the user actually picks, so merely opening the dialog
+            // never re-applies a preset on OK.
+            string goalText = PresetGoal >= 0 && PresetGoal < goals.Length
+                ? goals[PresetGoal]
+                : UiLanguage.T("当前设置", "Current settings");
+            AddRow(page, 0, 2, UiLanguage.T("优化目标", "Goal"),
+                UiLanguage.T("性能 / 推理 / 均衡", "Speed / quality / balanced"),
+                goals, PresetGoal, goalText, delegate(int index)
+                {
+                    PresetGoal = index;
+                });
+
+            AddRow(page, 1, 2, UiLanguage.T("CPU 功耗", "CPU power"),
+                string.IsNullOrEmpty(powerPlanName)
+                    ? UiLanguage.T("联动电源模式", "Switches power plan")
+                    : UiLanguage.T("联动电源模式", "Switches power plan") +
+                        " · " + UiLanguage.T("当前", "current") + " " + powerPlanName,
+                powers, power, null, delegate(int index)
+                {
+                    PresetPower = index;
+                });
         }
 
         private void BuildSpecPage(Panel page)
@@ -593,6 +657,14 @@ namespace BasaltLauncher
         private SetupSelect AddRow(Panel page, int index, int count, string title,
             string detail, string[] labels, int selected, Action<int> changed)
         {
+            return AddRow(page, index, count, title, detail, labels, selected,
+                null, changed);
+        }
+
+        private SetupSelect AddRow(Panel page, int index, int count, string title,
+            string detail, string[] labels, int selected, string displayText,
+            Action<int> changed)
+        {
             int top = RowTop(index, count);
             AddLabel(page, title, 0, top, 148, 18, 8.8F,
                 Color.FromArgb(226, 233, 241), true);
@@ -601,7 +673,11 @@ namespace BasaltLauncher
             select.Size = new Size(154, 28);
             select.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular,
                 GraphicsUnit.Point);
-            select.Text = labels[Math.Max(0, Math.Min(labels.Length - 1, selected))];
+            // displayText lets the caller show an aligned label (e.g. the
+            // current power plan name) that is not one of the dropdown items.
+            select.Text = string.IsNullOrEmpty(displayText)
+                ? labels[Math.Max(0, Math.Min(labels.Length - 1, selected))]
+                : displayText;
             select.MouseUp += delegate(object sender, MouseEventArgs args)
             {
                 if (args.Button != MouseButtons.Left || !select.Enabled)

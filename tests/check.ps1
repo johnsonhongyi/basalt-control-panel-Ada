@@ -12,7 +12,9 @@ try {
         & $exe @args
         exit $LASTEXITCODE
     }
-    & $exe
+    $log = Join-Path ([IO.Path]::GetTempPath()) 'basalt-check-last.log'
+    & $exe *> $log
+    Get-Content -LiteralPath $log
     if ($LASTEXITCODE -ne 0) { throw 'Runtime checks failed' }
 } finally {
     if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe }

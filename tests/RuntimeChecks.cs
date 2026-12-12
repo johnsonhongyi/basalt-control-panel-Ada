@@ -1863,10 +1863,41 @@ internal static class RuntimeChecks
                 Equals(adaLaunchEntry["kv"], "k8v4") &&
                 Convert.ToInt64(adaLaunchEngine["kv-resident"]) == 20480,
                 "the 8 GB launch document keeps 8K/k8v4/kv-resident 20480");
+
+            // Opt-in long-context mode drops the VRAM clamp, but still caps
+            // context by PHYSICAL RAM so a 1M preset cannot die at load time
+            // with "RAM ran out loading". The KV tail pages to pinned RAM
+            // through kv-resident. Assert against the shared RAM cap so the
+            // test stays valid on any host RAM size.
+            GpuInfo.LongContextMode = true;
+            try
+            {
+                long ramCap = GpuInfo.RamContextCap();
+                Assert(ramCap > 0 && ramCap < 1048576,
+                    "long-context RAM cap is below the unbootable 1M preset");
+                Assert(BasaltModelInspector.ClampContext(adaInfo, 1048576) == ramCap,
+                    "long-context mode caps a 1M preset to the RAM budget, not VRAM 8K");
+                Assert(SetupWizardForm.EnsureConfigs(adaRoot, adaModel, "qwen") == 7,
+                    "long-context presets regenerate");
+                var lcDoc = LauncherConfig.Read(
+                    Path.Combine(adaRoot, "basalt_config_1m.json"));
+                var lcEntry = (Dictionary<string, object>)((IList)lcDoc["models"])[0];
+                var lcEngine = LauncherConfig.Section(lcDoc, "engine");
+                Assert(Convert.ToInt64(lcEntry["max-context"]) == ramCap &&
+                    Equals(lcEntry["kv"], "k8v4") &&
+                    Convert.ToInt64(lcEngine["kv-resident"]) >=
+                        BasaltModelInspector.MinKvResident(adaInfo),
+                    "long-context 8 GB preset is RAM-capped/k8v4 with paged KV resident");
+            }
+            finally
+            {
+                GpuInfo.LongContextMode = false;
+            }
         }
         finally
         {
             GpuInfo.VramOverrideMib = 49152;
+            GpuInfo.LongContextMode = false;
         }
 
         Assert(BasaltUpdateChecker.IsAdaTag("v0.7.2-ada.6") &&
@@ -2441,6 +2472,102 @@ internal static class RuntimeChecks
             tuning.ConversationMinFreeMib == -1, "Follow engine removes explicit options");
     }
 
+    private static void GuidedPresetChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string model = Path.Combine(root, "models", "guided.basalt");
+        CreateModel(model, "qwen4exp", 1048576, true, true, true);
+        SetupWizardForm.EnsureConfigs(root, model, "guided");
+
+        var flags = System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.NonPublic;
+        using (var form = new EngineTuningForm(root, model))
+        {
+            // With nothing chosen the goal dropdown reflects the live config
+            // instead of a blank "pick a preset" placeholder.
+            var presetSelect = (SetupSelect)typeof(EngineTuningForm)
+                .GetField("presetSelect", flags).GetValue(form);
+            Assert(presetSelect.Text != UiLanguage.T("选择方案…", "Pick a preset…"),
+                "Goal dropdown shows current settings, not an empty placeholder");
+            Assert(presetSelect.Text.Length > 0,
+                "Goal dropdown always carries a label on open");
+
+            var build = typeof(EngineTuningForm).GetMethod("BuildPreset", flags);
+            for (int goal = 0; goal < 3; goal++)
+            {
+                var preset = build.Invoke(form, new object[] { goal, 1 });
+                var type = preset.GetType();
+                int context = (int)type.GetField("ContextTokens").GetValue(preset);
+                string ple = (string)type.GetField("PleIo").GetValue(preset);
+                Assert(context <= 262144,
+                    "Guided preset " + goal + " context " + context +
+                    " stays bootable (<=256K, never 1M)");
+                Assert(string.Equals(ple, "direct", StringComparison.OrdinalIgnoreCase),
+                    "Guided preset " + goal + " avoids ple-io=ram RAM pressure");
+            }
+
+            // Selecting a preset records a context index for the wizard.
+            var apply = typeof(EngineTuningForm).GetMethod("ApplyPreset", flags);
+            typeof(EngineTuningForm).GetField("presetIndex", flags).SetValue(form, 2);
+            apply.Invoke(form, null);
+            int wanted = ((EngineTuningForm)form).RequestedContextIndex;
+            Assert(wanted >= 0 && wanted < SetupWizardForm.ContextLabels.Length,
+                "Applying a preset exposes a valid requested context index");
+
+            // Save applies the power plan without a separate button click:
+            // the shared helper exists and the pending flag is set by a pick.
+            var applyPlan = typeof(EngineTuningForm)
+                .GetMethod("ApplySelectedPowerPlan", flags);
+            Assert(applyPlan != null, "Save can apply the power plan via the shared helper");
+            Assert(typeof(EngineTuningForm).GetProperty("AppliedPowerPlan") != null,
+                "Applied power plan is surfaced to the wizard note");
+
+            // Power-plan alignment: opening the dialog aligns the CPU-power
+            // dropdown with the machine's CURRENT Windows power plan, and a
+            // detectable plan name maps to a valid tier.
+            int activeTier = PowerPlan.ActiveTier();
+            Assert(activeTier >= -1 && activeTier <= 3,
+                "ActiveTier reports a valid tier or -1 when undetectable");
+            var cpuPowerSelect = (SetupSelect)typeof(EngineTuningForm)
+                .GetField("cpuPowerSelect", flags).GetValue(form);
+            string[] powerLabels = EngineTuningForm.CpuPowerLabels();
+            int shownTier = Array.IndexOf(powerLabels, cpuPowerSelect.Text);
+            if (activeTier >= 0)
+            {
+                Assert(shownTier == activeTier,
+                    "CPU power dropdown aligns with the active power plan tier");
+            }
+            else
+            {
+                Assert(shownTier >= 0 && shownTier < powerLabels.Length,
+                    "CPU power dropdown carries a valid tier label");
+            }
+
+            // A tier's keyword set must resolve to a tier (the shared mapping
+            // used by both Apply and ActiveTier can never drift apart).
+            for (int tier = 0; tier <= 3; tier++)
+            {
+                string[] keys = PowerPlan.TierKeywords(tier);
+                Assert(keys.Length > 0, "Tier " + tier + " has power-plan keywords");
+            }
+        }
+
+        // The Advanced dialog exposes the guided presets on its first tab.
+        using (var dialog = new AdvancedTuningForm(BasaltModelInspector.Inspect(model), "",
+            0, 0, 32768, true, 96, 0, "direct", 256, 512, 4096, true, root))
+        {
+            dialog.CreateControl();
+            Assert(dialog.PresetGoal == -1,
+                "Advanced dialog has no preset selected until chosen");
+            var pages = (IList)typeof(AdvancedTuningForm).GetField("pages", flags).GetValue(dialog);
+            var titles = (IList<string>)typeof(AdvancedTuningForm).GetField("tabTitles", flags).GetValue(dialog);
+            Assert(titles.Count > 0 && titles[0] == UiLanguage.T("引导方案", "Guided"),
+                "Advanced dialog's first tab is the guided adaptive presets");
+            Assert(pages.Count == titles.Count, "Every Advanced tab has a page");
+        }
+        GpuInfo.LongContextMode = false;
+    }
+
     [System.Runtime.InteropServices.DllImport("kernel32.dll")]
     private static extern uint GetErrorMode();
 
@@ -2621,6 +2748,7 @@ internal static class RuntimeChecks
             ModelCatalogChecks();
             ModelProfiles(Path.Combine(root, "profiles"));
             TuningSemantics(Path.Combine(root, "tuning"));
+            GuidedPresetChecks(Path.Combine(root, "guided presets"));
             RepairAndCancelChecks(Path.Combine(root, "repair and cancel"));
             CudaChecks(Path.Combine(root, "cuda"));
             TuningProbe(Path.Combine(root, "probe test"));

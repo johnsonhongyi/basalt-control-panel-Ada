@@ -117,6 +117,21 @@ namespace BasaltLauncher
             }
         }
 
+        public static bool LoadLongContextMode()
+        {
+            string raw = LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath, "long_context");
+            return raw == "1" || string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static void SaveLongContextMode(bool enabled)
+        {
+            if (!LauncherStorage.WriteValue(LauncherStorage.PrefsWritePath,
+                    "long_context", enabled ? "1" : "0"))
+            {
+                throw new IOException("无法保存长上下文设置，请检查控制台目录写入权限。");
+            }
+        }
+
         // The fixed token count cannot be inferred from a capped preset (the
         // 512K default and the 1M preset intentionally hold different values),
         // so keep the user's selected maximum beside the mode. The key is
@@ -1583,6 +1598,189 @@ namespace BasaltLauncher
 
     }
 
+    /// <summary>
+    /// Windows power-plan switching for the guided tuning presets. Plan GUIDs
+    /// differ per machine (OEM plans like "beast mode"), so enumerate at run
+    /// time and match by name, falling back to the built-in GUIDs.
+    /// </summary>
+    internal static class PowerPlan
+    {
+        internal const string Balanced = "381b4222-f694-41f0-9685-ff5bb260df2e";
+        internal const string HighPerformance = "8c5e7fda-b8ef-4839-80c2-4bf687e6f530";
+        internal const string PowerSaver = "a1841308-3541-4fab-bc81-f71556f20b4a";
+
+        private static string Run(string args, int timeoutMs)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(
+                    Path.Combine(Environment.SystemDirectory, "powercfg.exe"), args)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return "";
+                    if (!p.WaitForExit(timeoutMs))
+                    {
+                        try { p.Kill(); } catch { }
+                        return "";
+                    }
+                    return p.StandardOutput.ReadToEnd() ?? "";
+                }
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        internal static string ActiveGuid()
+        {
+            string text = Run("/getactivescheme", 3000);
+            Match m = Regex.Match(text,
+                "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+            return m.Success ? m.Value.ToLowerInvariant() : "";
+        }
+
+        internal static string ActiveName()
+        {
+            string text = Run("/getactivescheme", 3000);
+            int open = text.IndexOf('(');
+            int close = text.LastIndexOf(')');
+            if (open >= 0 && close > open) return text.Substring(open + 1, close - open - 1).Trim();
+            return "";
+        }
+
+        private static List<KeyValuePair<string, string>> ListPlans()
+        {
+            var byName = new List<KeyValuePair<string, string>>();
+            foreach (Match line in Regex.Matches(Run("/list", 3000),
+                "GUID:\\s*([0-9a-fA-F\\-]{36})\\s*\\(([^)]*)\\)"))
+            {
+                byName.Add(new KeyValuePair<string, string>(
+                    line.Groups[2].Value.Trim(),
+                    line.Groups[1].Value.ToLowerInvariant()));
+            }
+            return byName;
+        }
+
+        // Maps the Windows power tier to the plan keywords used by Apply and
+        // by the CPU-power dropdown alignment. Shared so both can never drift.
+        // Tier 0 = 100W+ (beast/high), 1 = 65W high, 2 = 45W balanced,
+        // 3 = 20W saver. 65W shares the high-performance keyword set, so on a
+        // machine without a distinct "65W/高性能" plan it aligns to the same
+        // plan as 100W (the best available match).
+        internal static string[] TierKeywords(int tier)
+        {
+            if (tier == 0) return new[] { "野兽", "高性能", "最佳性能", "卓越性能", "高表现", "performance", "high" };
+            if (tier == 1) return new[] { "65W", "高性能", "高表现", "最佳性能", "performance", "high" };
+            if (tier == 2) return new[] { "均衡模式", "平衡", "balanced" };
+            return new[] { "节能", "低功耗", "省电", "power saver" };
+        }
+
+        // kind: 0 = balanced, 1 = high performance, 2 = power saver
+        internal static bool Apply(int kind, out string name)
+        {
+            name = "";
+            string target = "";
+            var byName = ListPlans();
+            Func<string[], string> pick = keys =>
+            {
+                foreach (string key in keys)
+                {
+                    foreach (var kv in byName)
+                    {
+                        if (kv.Key.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0)
+                            return kv.Value;
+                    }
+                }
+                return "";
+            };
+            if (kind == 1)
+            {
+                target = pick(TierKeywords(0));
+                if (string.IsNullOrEmpty(target)) target = HighPerformance;
+            }
+            else if (kind == 2)
+            {
+                target = pick(TierKeywords(3));
+                if (string.IsNullOrEmpty(target)) target = PowerSaver;
+            }
+            else
+            {
+                target = pick(TierKeywords(2));
+                if (string.IsNullOrEmpty(target)) target = Balanced;
+            }
+            if (string.IsNullOrEmpty(target)) return false;
+            Run("/setactive " + target, 3000);
+            foreach (var kv in byName)
+            {
+                if (string.Equals(kv.Value, target, StringComparison.OrdinalIgnoreCase))
+                {
+                    name = kv.Key;
+                    break;
+                }
+            }
+            if (string.IsNullOrEmpty(name)) name = ActiveName();
+            return true;
+        }
+
+        // Detects which CPU-power dropdown tier matches the currently active
+        // Windows power plan, so the guided UI can align with reality instead
+        // of showing a stale default. Returns -1 when the active plan cannot
+        // be matched to any tier (or powercfg is unavailable).
+        internal static int ActiveTier()
+        {
+            string active = ActiveGuid();
+            if (string.IsNullOrEmpty(active)) return -1;
+            foreach (var plan in ListPlans())
+            {
+                if (!string.Equals(plan.Value, active, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string name = plan.Key ?? "";
+                // Tiers are checked best-match-first so a "野兽/高性能" plan
+                // never resolves to the weaker 65W tier it also contains.
+                for (int tier = 0; tier <= 3; tier++)
+                {
+                    foreach (string key in TierKeywords(tier))
+                    {
+                        if (name.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0)
+                            return tier;
+                    }
+                }
+            }
+            return -1;
+        }
+    }
+
+    /// <summary>
+    /// A guided tuning preset: one goal plus the machine's CPU power budget
+    /// maps to a complete set of engine parameters.
+    /// </summary>
+    internal sealed class TuningPreset
+    {
+        public string Name;
+        public string Kv;
+        public int ResidentCells;       // 0 = auto
+        public int Spec;                // -1 = follow engine
+        public int SuffixDraft;
+        public string Prefill;          // "auto" or fixed chunk
+        public int MaxRunning;
+        public int VramReserveMib;
+        public int RamReserveMib;
+        public bool ResidentExperts;
+        public int AdaptSwaps;
+        public string PleIo;
+        public int CpuShare100W;
+        public bool LongContext;
+        public int ContextTokens;
+        public string Hint;
+    }
+
     internal sealed class EngineTuningForm : ScaledForm
     {
         private static readonly string[] KvOrder =
@@ -1630,6 +1828,25 @@ namespace BasaltLauncher
         private int conversationMinFreeMib;
         private readonly SetupInput maxRunningInput;
         private readonly Label statusLabel;
+        private readonly SetupSelect presetSelect;
+        private readonly SetupSelect cpuPowerSelect;
+        private readonly Label presetHintLabel;
+        private int presetIndex = -1;
+        // True once the user actively picks a goal or power tier. Opening the
+        // dialog only ALIGNS the dropdowns to reality (saved config / current
+        // power plan) without setting these, so merely opening the dialog does
+        // not silently re-apply a preset on Save.
+        private bool presetTouched = false;
+        // Defaults to the tier matching the machine's current Windows power
+        // plan (detected at construction), so the dropdown reflects reality
+        // instead of a stale hard-coded tier.
+        private int cpuPowerIndex;
+        // True once the user picks a goal/power tier. Save applies the power
+        // plan too, so they do not have to click "Apply power plan" first.
+        private bool powerPlanPending = false;
+        // Set by ApplyPreset so the caller (wizard) can move the global context
+        // chip to the preset's target. -1 means the preset did not pick one.
+        private int requestedContextIndex = -1;
         private int kvIndex;
         private int residentIndex;
         private int specIndex;
@@ -1646,6 +1863,16 @@ namespace BasaltLauncher
         private int conversationCacheMib;
         private int conversationCacheDiskMib;
         private OptionPopup activePopup;
+
+        /// <summary>
+        /// The context preset index a guided preset wants the main control to
+        /// switch to. The wizard reads this after a successful save so the
+        /// context chip and the generated config agree with the chosen goal.
+        /// </summary>
+        public int RequestedContextIndex { get { return requestedContextIndex; } }
+
+        /// <summary>Power plan name applied on save, or null if none/failed.</summary>
+        public string AppliedPowerPlan { get; private set; }
 
         public EngineTuningForm(string root, Action ensureConfigs = null)
             : this(root, null, ensureConfigs, null)
@@ -1665,7 +1892,7 @@ namespace BasaltLauncher
             this.modelAlias = modelAlias;
             this.ensureConfigs = ensureConfigs;
             Text = UiLanguage.T("性能调优", "Performance tuning");
-            ClientSize = new Size(680, 470);
+            ClientSize = new Size(680, 566);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -1698,8 +1925,91 @@ namespace BasaltLauncher
                     "Memory, decode, prompt and concurrency; applied on the next start."),
                 22, 38, 640, 18, 7.4F, Color.FromArgb(126, 139, 153), false);
 
+            // Guided presets: goal x CPU power budget -> all parameters below.
+            var guideCard = new CardPanel();
+            guideCard.Location = new Point(18, 60);
+            guideCard.Size = new Size(640, 96);
+            guideCard.BackColor = Color.FromArgb(24, 27, 33);
+            guideCard.BorderColor = Color.FromArgb(112, 240, 166, 58);
+            guideCard.Radius = 14;
+            Controls.Add(guideCard);
+
+            AddLabel(guideCard, UiLanguage.T("① 优化目标", "① Goal"),
+                14, 8, 100, 16, 8.6F, Color.FromArgb(240, 166, 58), true);
+            presetSelect = new SetupSelect();
+            presetSelect.Location = new Point(14, 28);
+            // 194px so the longest preset label fits without clipping; the
+            // dropdown uses EndEllipsis as a safety net on narrow DPI scales.
+            presetSelect.Size = new Size(194, 30);
+            presetSelect.Font = new Font("Microsoft YaHei UI", 8.6F, FontStyle.Regular, GraphicsUnit.Point);
+            presetSelect.Text = UiLanguage.T("当前设置", "Current settings");
+            presetSelect.Cursor = Cursors.Hand;
+            presetSelect.MouseUp += delegate(object sender, MouseEventArgs args)
+            {
+                if (args.Button == MouseButtons.Left)
+                {
+                    ShowChoiceMenu(presetSelect, PresetLabels(),
+                        delegate(int i)
+                        {
+                            presetIndex = i;
+                            presetTouched = true;
+                            powerPlanPending = true;
+                            presetSelect.Text = PresetLabels()[i];
+                            ApplyPreset();
+                        });
+                }
+            };
+            guideCard.Controls.Add(presetSelect);
+
+            AddLabel(guideCard, UiLanguage.T("② CPU 功耗档位（联动电源模式）",
+                    "② CPU power tier (switches power plan)"),
+                222, 8, 300, 16, 8.6F, Color.FromArgb(240, 166, 58), true);
+            cpuPowerSelect = new SetupSelect();
+            cpuPowerSelect.Location = new Point(222, 28);
+            // 194px so the longest power-tier label fits without clipping;
+            // EndEllipsis in SetupSelect.OnPaint is the safety net.
+            cpuPowerSelect.Size = new Size(194, 30);
+            cpuPowerSelect.Font = new Font("Microsoft YaHei UI", 8.6F, FontStyle.Regular, GraphicsUnit.Point);
+            cpuPowerSelect.Text = CpuPowerLabel(cpuPowerIndex);
+            cpuPowerSelect.Cursor = Cursors.Hand;
+            cpuPowerSelect.MouseUp += delegate(object sender, MouseEventArgs args)
+            {
+                if (args.Button == MouseButtons.Left)
+                {
+                    ShowChoiceMenu(cpuPowerSelect, CpuPowerLabels(),
+                        delegate(int i)
+                        {
+                            cpuPowerIndex = i;
+                            powerPlanPending = true;
+                            if (presetIndex >= 0) presetTouched = true;
+                            cpuPowerSelect.Text = CpuPowerLabel(i);
+                            ApplyPreset();
+                        });
+                }
+            };
+            guideCard.Controls.Add(cpuPowerSelect);
+
+            var applyPlan = new FlatButton();
+            applyPlan.Text = UiLanguage.T("应用电源模式", "Apply power plan");
+            applyPlan.Location = new Point(430, 28);
+            applyPlan.Size = new Size(196, 30);
+            applyPlan.Font = new Font("Microsoft YaHei UI", 8.4F, FontStyle.Regular, GraphicsUnit.Point);
+            applyPlan.NormalBack = Color.FromArgb(30, 36, 43);
+            applyPlan.HoverBack = Color.FromArgb(47, 48, 46);
+            applyPlan.PressedBack = Color.FromArgb(25, 31, 37);
+            applyPlan.BorderColor = Color.FromArgb(112, 240, 166, 58);
+            applyPlan.ForeColor = Color.FromArgb(244, 178, 79);
+            applyPlan.Cursor = Cursors.Hand;
+            applyPlan.Click += delegate { ApplyPowerPlanOnly(); };
+            guideCard.Controls.Add(applyPlan);
+
+            presetHintLabel = AddLabel(guideCard,
+                UiLanguage.T("选好目标和功耗后自动填入全部参数；电源模式需点“应用电源模式”切换。",
+                    "Pick a goal and power tier to fill all parameters; click Apply power plan to switch the plan."),
+                14, 65, 612, 26, 7.2F, Color.FromArgb(126, 139, 153), false);
+
             var memoryCard = new CardPanel();
-            memoryCard.Location = new Point(18, 64);
+            memoryCard.Location = new Point(18, 164);
             memoryCard.Size = new Size(314, 292);
             memoryCard.BackColor = Color.FromArgb(19, 25, 33);
             memoryCard.BorderColor = Color.FromArgb(40, 51, 63);
@@ -1707,7 +2017,7 @@ namespace BasaltLauncher
             Controls.Add(memoryCard);
 
             var speedCard = new CardPanel();
-            speedCard.Location = new Point(344, 64);
+            speedCard.Location = new Point(344, 164);
             speedCard.Size = new Size(314, 292);
             speedCard.BackColor = Color.FromArgb(19, 25, 33);
             speedCard.BorderColor = Color.FromArgb(40, 51, 63);
@@ -1939,18 +2249,18 @@ namespace BasaltLauncher
                 154, 249, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
 
             UpdateKvResidentUi();
-            statusLabel = AddLabel(this, "", 18, 364, 644, 18,
+            statusLabel = AddLabel(this, "", 18, 464, 644, 18,
                 7.4F, Color.FromArgb(219, 132, 132), false);
             AddLabel(this,
                 UiLanguage.T("只改当前模型在各上下文预设中的条目；显示按所选上限估算，写入按各预设 max-context 封顶。",
                     "Only the current model's row is updated; estimates use the chosen ceiling, each preset caps it at max-context."),
-                18, 384, 644, 18, 6.8F, Color.FromArgb(106, 119, 133), false);
+                18, 484, 644, 18, 6.8F, Color.FromArgb(106, 119, 133), false);
 
-            var reset = MakeButton(UiLanguage.T("恢复默认", "Reset"), 18, 416, 112, 32, false);
+            var reset = MakeButton(UiLanguage.T("恢复默认", "Reset"), 18, 516, 112, 32, false);
             reset.Click += delegate { ResetDefaults(); };
             Controls.Add(reset);
 
-            var cancel = MakeButton(UiLanguage.T("取消", "Cancel"), 492, 416, 80, 32, false);
+            var cancel = MakeButton(UiLanguage.T("取消", "Cancel"), 492, 516, 80, 32, false);
             cancel.Click += delegate
             {
                 DialogResult = DialogResult.Cancel;
@@ -1958,10 +2268,11 @@ namespace BasaltLauncher
             };
             Controls.Add(cancel);
 
-            var save = MakeButton(UiLanguage.T("保存", "Save"), 584, 416, 80, 32, true);
+            var save = MakeButton(UiLanguage.T("保存", "Save"), 584, 516, 80, 32, true);
             save.Click += delegate { SaveAndClose(); };
             Controls.Add(save);
 
+            ReflectLoadedPreset(tuning);
             SyncButtonBackgrounds(this);
             UiLanguage.Apply(this);
         }
@@ -2003,6 +2314,270 @@ namespace BasaltLauncher
             UpdatePrefillDetail();
             ShowStatus(UiLanguage.T("已恢复默认值，点击“保存”后生效。",
                 "Defaults restored. Save to apply."), false);
+        }
+
+        internal static string[] PresetLabels()
+        {
+            return new[]
+            {
+                UiLanguage.T("🚀 最大性能（思考充足）", "🚀 Max performance"),
+                UiLanguage.T("🧠 最大推理（质量优先）", "🧠 Max reasoning (quality)"),
+                UiLanguage.T("⚖️ 均衡（都够强）", "⚖️ Balanced")
+            };
+        }
+
+        internal static string[] CpuPowerLabels()
+        {
+            return new[]
+            {
+                UiLanguage.T("100W+ 全性能（野兽/高性能）", "100W+ full (beast/high)"),
+                UiLanguage.T("65W 高性能", "65W high"),
+                UiLanguage.T("45W 平衡", "45W balanced"),
+                UiLanguage.T("20W 节能 / 低功耗", "20W saver / low")
+            };
+        }
+
+        // Compact variants for narrow dropdowns (e.g. the Advanced guided tab).
+        internal static string[] CpuPowerShortLabels()
+        {
+            return new[]
+            {
+                UiLanguage.T("100W+ 全性能", "100W+ full"),
+                UiLanguage.T("65W 高性能", "65W high"),
+                UiLanguage.T("45W 平衡", "45W balanced"),
+                UiLanguage.T("20W 节能", "20W saver")
+            };
+        }
+
+        private static string CpuPowerLabel(int i)
+        {
+            string[] all = CpuPowerLabels();
+            return all[Math.Max(0, Math.Min(all.Length - 1, i))];
+        }
+
+        // CPU share baseline per goal, scaled by the chosen power tier.
+        private static int[] CpuShareByTier(int preset)
+        {
+            // Order: 100W, 65W, 45W, 20W
+            if (preset == 0) return new[] { 70, 50, 30, 0 };   // performance
+            if (preset == 1) return new[] { 35, 25, 15, 0 };   // reasoning: conservative
+            return new[] { 55, 40, 22, 0 };                    // balanced
+        }
+
+        private static int ContextIndexForTokens(int tokens)
+        {
+            long[] all = SetupWizardForm.ContextTokens;
+            for (int i = 0; i < all.Length; i++)
+            {
+                if (all[i] == tokens) return i;
+            }
+            return -1;
+        }
+
+        private static string FormatTokens(int tokens)
+        {
+            if (tokens >= 1048576 && tokens % 1048576 == 0)
+                return (tokens / 1048576).ToString(CultureInfo.InvariantCulture) + "M";
+            if (tokens >= 1024 && tokens % 1024 == 0)
+                return (tokens / 1024).ToString(CultureInfo.InvariantCulture) + "K";
+            return tokens.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private TuningPreset BuildPreset(int goal, int power)
+        {
+            var p = new TuningPreset();
+            p.CpuShare100W = CpuShareByTier(goal)[Math.Max(0, Math.Min(3, power))];
+            p.MaxRunning = 1;             // single-request stability on 8 GB
+            p.ResidentExperts = true;
+            // KV tail pages to pinned RAM on long contexts. Budget the context
+            // from PHYSICAL RAM, not the card's VRAM: ~28 KiB/token here means
+            // 1M context alone needs ~30 GiB and collides with the ~11 GiB
+            // expert copy -> "RAM ran out loading" before weights land. Keep
+            // every preset inside a budget the machine can actually boot.
+            // GpuInfo is the single RAM-budget source shared with config
+            // generation, so the tuning dialog and the context chip can never
+            // disagree about what fits.
+            long ramCap = GpuInfo.RamContextCap();
+            int maxCtx = ramCap > 0 ? (int)ramCap : 131072;
+
+            if (goal == 0)                // max performance
+            {
+                p.Name = PresetLabels()[0];
+                p.Kv = "k8v4"; p.ResidentCells = 20480; p.Spec = -1; p.SuffixDraft = 0;
+                p.Prefill = "auto"; p.VramReserveMib = 256; p.RamReserveMib = 2048;
+                p.AdaptSwaps = 96; p.PleIo = "direct";
+                p.LongContext = true; p.ContextTokens = maxCtx;
+                p.Hint = UiLanguage.T(
+                    "k8v4 最省显存 + 引擎默认投机解码 + 动态分块：单请求吞吐最高；上下文按物理内存自动封顶，保证可启动。",
+                    "k8v4 (least VRAM) + engine default drafting + chunked prefill: top throughput; context auto-capped by RAM so it always boots.");
+            }
+            else if (goal == 1)           // max reasoning / quality
+            {
+                p.Name = PresetLabels()[1];
+                p.Kv = "int8"; p.ResidentCells = 32768; p.Spec = 8; p.SuffixDraft = 3;
+                p.Prefill = "16384"; p.VramReserveMib = 512; p.RamReserveMib = 4096;
+                p.AdaptSwaps = 96; p.PleIo = "direct";
+                p.LongContext = true; p.ContextTokens = Math.Min(maxCtx, 262144);
+                p.Hint = UiLanguage.T(
+                    "int8 KV + 更大常驻 + 固定分块 + 保守投机：减少换页抖动，greedy 输出更稳定；上下文按物理内存封顶（≤256K）。",
+                    "int8 KV + larger resident + fixed chunks + conservative drafting: less paging, steadier greedy; context RAM-capped (≤256K).");
+            }
+            else                          // balanced
+            {
+                p.Name = PresetLabels()[2];
+                p.Kv = "k8v4"; p.ResidentCells = 20480; p.Spec = 8; p.SuffixDraft = 3;
+                p.Prefill = "auto"; p.VramReserveMib = 256; p.RamReserveMib = 3072;
+                p.AdaptSwaps = 96; p.PleIo = "direct";
+                p.LongContext = true; p.ContextTokens = Math.Min(maxCtx, 131072);
+                p.Hint = UiLanguage.T(
+                    "省显存 KV + 默认投机 + 动态分块 + 折中内存：速度与质量都够强；上下文按物理内存封顶（≤128K）。",
+                    "Compact KV + default drafting + chunked prefill + middle RAM: strong speed and quality; context RAM-capped (≤128K).");
+            }
+            return p;
+        }
+
+        /// <summary>
+        /// On open, reflect the loaded configuration in the guided header:
+        /// if the saved values line up with one of the presets, preselect it
+        /// (so changing the CPU tier applies that goal), otherwise keep the
+        /// "current settings" label and describe the effective values.
+        /// </summary>
+        private void ReflectLoadedPreset(EngineTuning tuning)
+        {
+            // First align the CPU-power dropdown with the machine's CURRENT
+            // Windows power plan. This is display-only (presetTouched stays
+            // false), so merely opening the dialog never re-applies a preset
+            // on Save unless the user actively picks something. The plan NAME
+            // goes into the wide hint label, not the narrow dropdown, so the
+            // dropdown text stays within its width budget.
+            int activeTier = PowerPlan.ActiveTier();
+            if (activeTier >= 0) cpuPowerIndex = activeTier;
+            string powerPlanName = PowerPlan.ActiveName();
+            string powerNote = string.IsNullOrEmpty(powerPlanName)
+                ? ""
+                : " · " + UiLanguage.T("当前电源模式", "current power plan") +
+                    " " + powerPlanName;
+            cpuPowerSelect.Text = CpuPowerLabel(cpuPowerIndex);
+
+            if (!supportsPrefillCpuShare)
+            {
+                presetHintLabel.Text = UiLanguage.T(
+                    "下方为当前生效参数；可直接修改，或选方案一键套用。",
+                    "Below are the live values; edit directly or pick a preset.")
+                    + powerNote;
+                return;
+            }
+            for (int goal = 0; goal < 3; goal++)
+            {
+                for (int power = 0; power < 4; power++)
+                {
+                    TuningPreset p = BuildPreset(goal, power);
+                    int resident = tuning.KvResidentAuto ? -1 : tuning.KvResidentTokens;
+                    if (!string.Equals(tuning.Kv, p.Kv, StringComparison.OrdinalIgnoreCase) ||
+                        resident != p.ResidentCells ||
+                        tuning.Spec != p.Spec || tuning.SuffixDraft != p.SuffixDraft ||
+                        !string.Equals(NormalizePrefill(tuning.Prefill),
+                            NormalizePrefill(p.Prefill), StringComparison.OrdinalIgnoreCase) ||
+                        tuning.VramReserveMib != p.VramReserveMib ||
+                        tuning.RamReserveMib != p.RamReserveMib ||
+                        tuning.AdaptSwaps != p.AdaptSwaps ||
+                        !string.Equals(tuning.PleIo ?? "direct", p.PleIo ?? "direct",
+                            StringComparison.OrdinalIgnoreCase) ||
+                        tuning.PrefillCpuSharePercent != p.CpuShare100W)
+                    {
+                        continue;
+                    }
+                    presetIndex = goal;
+                    // The saved config is the user's explicit choice; it wins
+                    // over the auto-detected power-plan alignment.
+                    cpuPowerIndex = power;
+                    presetSelect.Text = p.Name;
+                    cpuPowerSelect.Text = CpuPowerLabel(power);
+                    presetHintLabel.Text = UiLanguage.T("当前配置对应", "Current config matches")
+                        + " " + p.Name + " · " + CpuPowerLabel(power) + powerNote;
+                    return;
+                }
+            }
+            presetHintLabel.Text = UiLanguage.T(
+                "下方为当前生效参数（自定义）；可直接修改，或选方案一键套用。",
+                "Below are the live values (custom); edit directly or pick a preset.")
+                + powerNote;
+        }
+
+        private void ApplyPreset()
+        {
+            if (presetIndex < 0)
+            {
+                presetHintLabel.Text = UiLanguage.T(
+                    "请先选①优化目标，再选②CPU 功耗档位。",
+                    "Pick ① goal, then ② CPU power tier.");
+                return;
+            }
+            TuningPreset p = BuildPreset(presetIndex, cpuPowerIndex);
+
+            int kv = IndexOf(kvValues, p.Kv);
+            if (kv < 0) kv = 0;
+            kvIndex = kv;
+            residentIndex = p.ResidentCells > 0
+                ? IndexOfResident(p.ResidentCells, false)
+                : 0;
+            specIndex = IndexOfSpec(p.Spec, p.SuffixDraft);
+            prefillIndex = IndexOfPrefill(p.Prefill);
+            residentExperts = p.ResidentExperts;
+            adaptSwaps = p.AdaptSwaps;
+            pleIo = p.PleIo ?? "direct";
+
+            kvSelect.Text = KvLabel(kvIndex);
+            residentSelect.Text = ResidentDisplayLabel(residentIndex);
+            specSelect.Text = SpecLabel(specIndex);
+            prefillSelect.Text = PrefillLabel(prefillIndex);
+            vramInput.Text = p.VramReserveMib.ToString(CultureInfo.InvariantCulture);
+            ramInput.Text = p.RamReserveMib.ToString(CultureInfo.InvariantCulture);
+            maxRunningInput.Text = Math.Min(maxRunningLimit, p.MaxRunning)
+                .ToString(CultureInfo.InvariantCulture);
+            prefillCpuShareInput.Text = supportsPrefillCpuShare
+                ? p.CpuShare100W.ToString(CultureInfo.InvariantCulture) : "";
+
+            UpdateKvResidentUi();
+            UpdatePrefillDetail();
+            GpuInfo.LongContextMode = p.LongContext;
+
+            // Remember which context chip this preset needs. The wizard reads
+            // RequestedContextIndex after save and switches the global context
+            // so a 128K/256K preset never runs under a stale 1M config that
+            // cannot fit the KV tail into RAM.
+            requestedContextIndex = ContextIndexForTokens(p.ContextTokens);
+            string ctxName = requestedContextIndex >= 0 &&
+                requestedContextIndex < SetupWizardForm.ContextLabels.Length
+                    ? SetupWizardForm.ContextLabels[requestedContextIndex]
+                    : FormatTokens(p.ContextTokens);
+            presetHintLabel.Text = p.Name + " · " + UiLanguage.T("上下文", "Context") +
+                " " + ctxName + " · " + p.Hint;
+        }
+
+        // Returns the applied plan name, or null when the switch failed.
+        private string ApplySelectedPowerPlan()
+        {
+            // 0/1 -> high performance, 2 -> balanced, 3 -> saver
+            int kind = cpuPowerIndex <= 1 ? 1 : (cpuPowerIndex == 3 ? 2 : 0);
+            string name;
+            return PowerPlan.Apply(kind, out name) ? name : null;
+        }
+
+        private void ApplyPowerPlanOnly()
+        {
+            string name = ApplySelectedPowerPlan();
+            if (name != null)
+            {
+                powerPlanPending = false;
+                presetHintLabel.Text = UiLanguage.T("电源模式已切换为", "Power plan switched to")
+                    + " " + name + " · " + CpuPowerLabel(cpuPowerIndex);
+            }
+            else
+            {
+                ShowStatus(UiLanguage.T("未能切换电源模式（可能需要管理员权限）。",
+                    "Could not switch power plan (may need admin rights)."), true);
+            }
         }
 
         private void ShowStatus(string text, bool error)
@@ -2082,12 +2657,24 @@ namespace BasaltLauncher
             tuning.SupportsPleInflight = supportsPleInflight;
             tuning.SupportsConversationCache = supportsConversationCache;
 
+            // Save is linked to the power plan: once a goal/power tier was
+            // chosen, apply it here so no separate "Apply power plan" click
+            // is required. A failed switch (admin rights) must not block the
+            // parameter save.
+            string powerPlanName = null;
+            if (powerPlanPending)
+            {
+                powerPlanName = ApplySelectedPowerPlan();
+            }
+            AppliedPowerPlan = powerPlanName;
+
             int count;
             try
             {
                 if (ensureConfigs != null) ensureConfigs();
                 tuning.ModelAlias = modelAlias;
                 count = tuning.Save(root, modelPath, modelAlias);
+                EngineTuning.SaveLongContextMode(GpuInfo.LongContextMode);
             }
             catch (Exception ex)
             {
@@ -2308,12 +2895,19 @@ namespace BasaltLauncher
             {
                 return;
             }
+            // Hand the guided tab the live alignment so its "引导方案" dropdowns
+            // open on the current goal/power instead of a blank placeholder.
+            int goal = presetTouched ? presetIndex : -1;
+            int power = presetTouched
+                ? cpuPowerIndex
+                : (PowerPlan.ActiveTier() >= 0 ? PowerPlan.ActiveTier() : cpuPowerIndex);
             using (var dialog = new AdvancedTuningForm(modelInfo, drafter,
                 draftExperts, mtpMaxT, mtpWindow, residentExperts, adaptSwaps,
                 residentBudgetGib, pleIo, pleInflight, conversationCacheMib,
                 conversationCacheDiskMib, modelInfo != null && modelInfo.HasDmtp &&
                     EngineCapabilities.SupportsDmtp(root), root,
-                poolWorkers, conversationSlots, conversationMinFreeMib))
+                poolWorkers, conversationSlots, conversationMinFreeMib,
+                goal, power))
             {
                 if (dialog.ShowDialog(this) == DialogResult.OK)
                 {
@@ -2331,6 +2925,22 @@ namespace BasaltLauncher
                     poolWorkers = dialog.PoolWorkersValue;
                     conversationSlots = dialog.ConversationSlotsValue;
                     conversationMinFreeMib = dialog.ConversationMinFreeMibValue;
+                    // A guided preset picked on the Advanced "引导方案" tab wins
+                    // over the raw advanced switches: re-apply the full goal x
+                    // power plan so every field and the context stay coherent.
+                    if (dialog.PresetGoal >= 0)
+                    {
+                        presetIndex = dialog.PresetGoal;
+                        cpuPowerIndex = dialog.PresetPower >= 0 ? dialog.PresetPower : cpuPowerIndex;
+                        // The advanced guided tab is an explicit pick, so Save
+                        // must apply the power plan too.
+                        presetTouched = true;
+                        powerPlanPending = true;
+                        presetSelect.Text = PresetLabels()[presetIndex];
+                        cpuPowerSelect.Text = CpuPowerLabel(cpuPowerIndex);
+                        ApplyPreset();
+                        ApplyPowerPlanOnly();
+                    }
                 }
             }
         }
