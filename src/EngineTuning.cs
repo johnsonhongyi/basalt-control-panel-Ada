@@ -2214,6 +2214,8 @@ namespace BasaltLauncher
         private readonly Label residentDetailLabel;
         private readonly SetupInput vramInput;
         private readonly SetupInput ramInput;
+        private readonly Label memoryGuardLabel;
+        private readonly Label memorySuggestionLabel;
         private readonly SetupSelect specSelect;
         private readonly FlatButton advancedButton;
         private readonly SetupSelect prefillSelect;
@@ -2437,7 +2439,7 @@ namespace BasaltLauncher
 
             var memoryCard = new CardPanel();
             memoryCard.Location = new Point(18, 164);
-            memoryCard.Size = new Size(314, 292);
+            memoryCard.Size = new Size(314, 356);
             memoryCard.BackColor = Color.FromArgb(19, 25, 33);
             memoryCard.BorderColor = Color.FromArgb(40, 51, 63);
             memoryCard.Radius = 14;
@@ -2445,7 +2447,7 @@ namespace BasaltLauncher
 
             var speedCard = new CardPanel();
             speedCard.Location = new Point(344, 164);
-            speedCard.Size = new Size(314, 292);
+            speedCard.Size = new Size(314, 356);
             speedCard.BackColor = Color.FromArgb(19, 25, 33);
             speedCard.BorderColor = Color.FromArgb(40, 51, 63);
             speedCard.Radius = 14;
@@ -2510,9 +2512,11 @@ namespace BasaltLauncher
             answerRoom = tuning.AnswerRoom ?? "";
             // The reasoning-strength card pushes every footer control below
             // it, so the window grows by 96px when at least one thinking knob
-            // is present. Setting ClientSize here (after tuning loads) is what
+            // is present. The memory card grew by 64px for the guard-explain
+            // labels, which shifts every footer control down by the same
+            // amount. Setting ClientSize here (after tuning loads) is what
             // keeps the footer buttons inside the client area.
-            ClientSize = new Size(680, tuning.SupportsReasoningStrength ? 662 : 566);
+            ClientSize = new Size(680, tuning.SupportsReasoningStrength ? 726 : 630);
 
             AddLabel(memoryCard, UiLanguage.T("KV 精度", "KV precision"),
                 14, 40, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
@@ -2583,9 +2587,24 @@ namespace BasaltLauncher
             ramInput.Size = new Size(132, 30);
             ramInput.Font = new Font("Microsoft YaHei UI", 8.8F, FontStyle.Regular, GraphicsUnit.Point);
             ramInput.Text = tuning.RamReserveMib.ToString(CultureInfo.InvariantCulture);
+            LastRamReserveMib = tuning.RamReserveMib;
             memoryCard.Controls.Add(ramInput);
-            AddLabel(memoryCard, UiLanguage.T("给系统和浏览器留出", "RAM left for apps"),
+            AddLabel(memoryCard, UiLanguage.T("软底线，可临时借用", "Soft floor, borrowable"),
                 154, 249, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+
+            // The reserve is a soft floor the engine borrows against, not an
+            // exit: below it conversations park to disk and a request waits
+            // up to 30 s; only under the hard floor does a request stop. The
+            // labels below explain that in one line and list the concrete
+            // levers (trim, disk tier, reserve tuning, page file) that keep
+            // the model up. Refreshed on every reserve edit so the advice
+            // tracks the number the user is typing.
+            memoryGuardLabel = AddLabel(memoryCard, "", 14, 288, 286, 30,
+                6.9F, Color.FromArgb(126, 139, 153), false);
+            memorySuggestionLabel = AddLabel(memoryCard, "", 14, 318, 286, 30,
+                6.9F, Color.FromArgb(106, 119, 133), false);
+            ramInput.TextChanged += delegate { UpdateMemoryGuardAdvice(); };
+            UpdateMemoryGuardAdvice();
 
             AddLabel(speedCard, UiLanguage.T("投机解码", "Speculative decoding"),
                 14, 40, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
@@ -2693,9 +2712,10 @@ namespace BasaltLauncher
             UpdateKvResidentUi();
             // The reasoning-strength knobs are config-schema keys served by
             // the Python server, so the card always exists; everything below
-            // is laid out to make room for it.
+            // is laid out to make room for it. The cards grew by 64px for the
+            // guard labels, so the footer moves down by the same amount.
             bool reasoning = tuning.SupportsReasoningStrength;
-            int footerTop = reasoning ? 560 : 464;
+            int footerTop = reasoning ? 624 : 528;
             BuildReasoningCard(reasoning, footerTop - 96);
             statusLabel = AddLabel(this, "", 18, footerTop, 644, 18,
                 7.4F, Color.FromArgb(219, 132, 132), false);
@@ -2755,6 +2775,7 @@ namespace BasaltLauncher
             prefillSelect.Text = PrefillLabel(prefillIndex);
             vramInput.Text = defaults.VramReserveMib.ToString(CultureInfo.InvariantCulture);
             ramInput.Text = defaults.RamReserveMib.ToString(CultureInfo.InvariantCulture);
+            LastRamReserveMib = defaults.RamReserveMib;
             maxRunningInput.Text = Math.Min(maxRunningLimit, defaults.MaxRunning)
                 .ToString(CultureInfo.InvariantCulture);
 
@@ -3302,6 +3323,7 @@ namespace BasaltLauncher
             prefillSelect.Text = PrefillLabel(prefillIndex);
             vramInput.Text = p.VramReserveMib.ToString(CultureInfo.InvariantCulture);
             ramInput.Text = p.RamReserveMib.ToString(CultureInfo.InvariantCulture);
+            LastRamReserveMib = p.RamReserveMib;
             maxRunningInput.Text = Math.Min(maxRunningLimit, p.MaxRunning)
                 .ToString(CultureInfo.InvariantCulture);
             prefillCpuShareInput.Text = supportsPrefillCpuShare
@@ -3668,6 +3690,49 @@ namespace BasaltLauncher
             }
         }
 
+        /// <summary>
+        /// Rewrites the two memory-guard labels under the RAM reserve input:
+        /// what the reserve actually does (a soft floor that can be borrowed
+        /// from, not an exit) and the concrete levers that keep the model up
+        /// when RAM runs low. Pure of side effects beyond the two labels, so
+        /// it is safe to call from TextChanged, presets, resets and the
+        /// advanced dialog.
+        /// </summary>
+        private void UpdateMemoryGuardAdvice()
+        {
+            if (memoryGuardLabel == null || memorySuggestionLabel == null)
+            {
+                return;
+            }
+            int reserve;
+            if (!int.TryParse(ramInput != null ? ramInput.Text : null,
+                    NumberStyles.Integer, CultureInfo.InvariantCulture,
+                    out reserve) || reserve < 0)
+            {
+                // An empty or invalid field is mid-typing: fall back to the
+                // last known value instead of explaining "guard off".
+                reserve = Math.Max(0, LastRamReserveMib);
+            }
+            memoryGuardLabel.Text = MemoryGuardAdvisor.Explain(
+                reserve, conversationMinFreeMib);
+            memoryGuardLabel.ForeColor = Color.FromArgb(126, 139, 153);
+
+            List<string> lines = MemoryGuardAdvisor.Suggestions(reserve,
+                conversationMinFreeMib, conversationCacheDiskMib,
+                residentExperts, supportsConversationCache,
+                supportsConversationCache, MemoryGuardAdvisor.TotalRamMib(),
+                MemoryGuardAdvisor.CommitFreeMib(),
+                MemoryGuardAdvisor.PageFileAutomatic() ?? true);
+            memorySuggestionLabel.Text = lines.Count == 0
+                ? ""
+                : UiLanguage.Clamp(string.Join(" · ", lines.ToArray()));
+        }
+
+        // Last known ram-reserve-mib, read at construction. UpdateMemoryGuardAdvice
+        // falls back to it while the input is empty or invalid (mid-typing), so
+        // the advice never flips to "guard off" on a keystroke.
+        private int LastRamReserveMib;
+
         private void OpenAdvanced()
         {
             if (advancedButton == null || !advancedButton.Enabled)
@@ -3716,6 +3781,11 @@ namespace BasaltLauncher
                     poolWorkers = dialog.PoolWorkersValue;
                     conversationSlots = dialog.ConversationSlotsValue;
                     conversationMinFreeMib = dialog.ConversationMinFreeMibValue;
+                    // The advanced dialog carries the conversation-cache floor
+                    // and disk tier that the guard advice is built from; the
+                    // labels under the reserve must not keep quoting the old
+                    // pair after the dialog closes.
+                    UpdateMemoryGuardAdvice();
                     // A guided preset picked on the Advanced "引导方案" tab wins
                     // over the raw advanced switches: re-apply the full goal x
                     // power plan so every field and the context stay coherent.

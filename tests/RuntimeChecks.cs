@@ -2840,6 +2840,259 @@ internal static class RuntimeChecks
         }
     }
 
+    // Verifies the RAM-reserve guard advice: the reserve is a soft floor the
+    // engine borrows against (park to disk, 30 s wait), not an exit; only the
+    // hard floor stops a running request. Covers the pure figures, the parsed
+    // guard events the user actually reported, the advice list, the trim
+    // response parser and the two UI seams (the guard labels under the RAM
+    // reserve field, the footer hint in the control panel).
+    private static void MemoryGuardAdvisorChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string model = Path.Combine(root, "models", "guard.basalt");
+        CreateModel(model, "qwen4exp", 262144, true, true, true);
+        Assert(SetupWizardForm.EnsureConfigs(root, model, "guard") == 7,
+            "Guard fixture generates the presets");
+
+        // --- The pure figures ------------------------------------------------
+        // The guard the engine holds is the LARGER of the reserve and the
+        // conversation-cache floor; 0 turns it off entirely.
+        Assert(MemoryGuardAdvisor.EffectiveGuard(2048, -1) == 2048,
+            "A follow-engine cache floor leaves the reserve in charge");
+        Assert(MemoryGuardAdvisor.EffectiveGuard(2048, 2560) == 2560,
+            "The larger of reserve and cache floor is the real guard");
+        Assert(MemoryGuardAdvisor.EffectiveGuard(0, 2560) == 0,
+            "A zero reserve turns the guard off");
+        Assert(MemoryGuardAdvisor.EffectiveGuard(-1, -1) == 0,
+            "Invalid figures leave no guard");
+        // The hard floor below which a running request stops: half the
+        // reserve, never under 1 GiB. 956 < 1024 matches the user's log.
+        Assert(MemoryGuardAdvisor.CriticalFloor(2048) == 1024,
+            "The hard floor is half the 2048 reserve");
+        Assert(MemoryGuardAdvisor.CriticalFloor(1024) == 1024,
+            "The hard floor never drops below 1 GiB");
+        Assert(MemoryGuardAdvisor.CriticalFloor(4096) == 2048,
+            "A larger reserve lifts the hard floor with it");
+        Assert(MemoryGuardAdvisor.CriticalFloor(0) == 0,
+            "Guard off means no hard floor");
+
+        // --- Explain: one line, honest about borrowing ------------------------
+        string explain = MemoryGuardAdvisor.Explain(2048, -1);
+        Assert(explain.Contains("2048") && explain.Contains("30") &&
+            explain.Contains("1024"),
+            "The explain line quotes the guard, the wait and the hard floor");
+        Assert(MemoryGuardAdvisor.Explain(0, -1) == "",
+            "A zero reserve has nothing to explain");
+        // With the cache floor above the reserve, the guard is the cache
+        // floor (2560) and the hard floor is its half (1280): the explain
+        // line must quote both and name the governing floor.
+        string parked = MemoryGuardAdvisor.Explain(2048, 2560);
+        Assert(parked.Contains("2560") && parked.Contains("1280") &&
+            parked.Contains("实际按缓存下限 2560"),
+            "The cache floor governs and is quoted when it is the larger floor");
+
+        // --- Parse: the exact strings the user reported -----------------------
+        var soft = MemoryGuardAdvisor.Parse(
+            "RAM low (2061 MiB free < 2048 MiB guard): request stopped; " +
+            "other programs took 2801 MiB since the engine was ready");
+        Assert(soft != null && soft.FreeMib == 2061 && soft.GuardMib == 2048 &&
+            soft.TookMib == 2801,
+            "The soft-floor event parses (free/guard/took)");
+        var hard = MemoryGuardAdvisor.Parse(
+            "RAM critical (956 MiB free < 1024 MiB hard floor): request " +
+            "stopped; other programs took 3906 MiB since the engine was ready");
+        Assert(hard != null && hard.FreeMib == 956 && hard.GuardMib == 1024 &&
+            hard.TookMib == 3906,
+            "The hard-floor event parses (free/guard/took)");
+        Assert(MemoryGuardAdvisor.Parse("") == null &&
+            MemoryGuardAdvisor.Parse("all good") == null &&
+            MemoryGuardAdvisor.Parse("RAM low (x MiB free < 2048 MiB guard)") == null,
+            "Non-guard text parses to nothing");
+
+        // --- Interpret: below the floor is an error, above it is a borrow ----
+        // A hard-floor event (956 < the reported 1024) reads as a stopped
+        // request whose recovery is to clean memory; the model stays up.
+        string hardReading = MemoryGuardAdvisor.Interpret(hard);
+        Assert(hardReading.Contains("956") && hardReading.Contains("1024") &&
+            hardReading.Contains("停掉") && hardReading.Contains("清理内存"),
+            "A hard-floor event reads as a stopped request with recovery");
+        // A soft-floor event (2061 < the reported 2048? no: 2061 >= 1024 but
+        // the reported guard is 2048 and 2061 >= 2048 is false ... 2061 is
+        // above 2048, so this reads as the borrow branch).
+        string softReading = MemoryGuardAdvisor.Interpret(soft);
+        Assert(softReading.Length > 0 &&
+            softReading != hardReading &&
+            softReading.Contains("2061") && softReading.Contains("2048") &&
+            softReading.Contains("30"),
+            "A soft-floor event reads differently from a hard-floor one");
+        Assert(MemoryGuardAdvisor.Interpret(null) == "",
+            "An unknown event says nothing");
+
+        // --- Suggestions: the trim lever is always first ----------------------
+        List<string> suggestions = MemoryGuardAdvisor.Suggestions(2048, -1,
+            0, true, true, true, 4096, 5120, true);
+        Assert(suggestions.Count > 0 &&
+            suggestions[0].Contains("清理内存"),
+            "The trim lever heads every advice list");
+        List<string> diskHint = MemoryGuardAdvisor.Suggestions(2048, -1,
+            0, true, true, true, 4096, 5120, true);
+        Assert(diskHint.Count > 1 && diskHint[1].Contains("4096"),
+            "A disk tier at 0 earns the enable hint");
+        List<string> parkHint = MemoryGuardAdvisor.Suggestions(2048, 2560,
+            4096, true, true, true, 4096, 5120, true);
+        bool saysTuneTogether = false;
+        for (int i = 0; i < parkHint.Count; i++)
+        {
+            if (parkHint[i].Contains("2560") && parkHint[i].Contains("2048"))
+            {
+                saysTuneTogether = true;
+                break;
+            }
+        }
+        Assert(saysTuneTogether,
+            "A cache floor above the reserve is called out");
+        List<string> commitHint = MemoryGuardAdvisor.Suggestions(2048, -1,
+            4096, true, true, true, 4096, 512, true);
+        bool saysCommit = false;
+        for (int i = 0; i < commitHint.Count; i++)
+        {
+            if (commitHint[i].Contains("512") && commitHint[i].Contains("提交内存"))
+            {
+                saysCommit = true;
+                break;
+            }
+        }
+        Assert(saysCommit,
+            "A near-zero commit charge earns the page-file hint");
+        List<string> residentHint = MemoryGuardAdvisor.Suggestions(2048, -1,
+            4096, true, true, true, 4096, 5120, true);
+        bool saysResident = false;
+        for (int i = 0; i < residentHint.Count; i++)
+        {
+            if (residentHint[i].Contains("mmap-experts"))
+            {
+                saysResident = true;
+                break;
+            }
+        }
+        Assert(saysResident,
+            "A resident expert tier is flagged as the RAM hog");
+        // The reserve is over-generous while RAM is plentiful: say so.
+        List<string> trimReserve = MemoryGuardAdvisor.Suggestions(4096, -1,
+            4096, true, true, true, 12288, 5120, true);
+        bool saysTrimReserve = false;
+        for (int i = 0; i < trimReserve.Count; i++)
+        {
+            if (trimReserve[i].Contains("2048") && trimReserve[i].Contains("4096"))
+            {
+                saysTrimReserve = true;
+                break;
+            }
+        }
+        Assert(saysTrimReserve,
+            "A generous reserve with RAM to spare is suggested down");
+
+        // --- The trim response parser ----------------------------------------
+        Assert(ControlForm.TrimValueForTests(
+            "{\"status\":\"ok\",\"before_mib\":123,\"after_mib\":45}",
+            "before_mib") == "123", "Trim parser reads before_mib");
+        Assert(ControlForm.TrimValueForTests(
+            "{\"status\":\"ok\",\"before_mib\":123,\"after_mib\":45}",
+            "after_mib") == "45", "Trim parser reads after_mib");
+        Assert(ControlForm.TrimValueForTests(
+            "{\"status\":\"busy\",\"note\":\"x\"}", "before_mib") == null,
+            "A missing key parses to nothing");
+        Assert(ControlForm.TrimValueForTests("", "before_mib") == null &&
+            ControlForm.TrimValueForTests(null, "before_mib") == null,
+            "An empty body parses to nothing");
+
+        // --- The tuning dialog: guard labels and their refresh ---------------
+        var flags = System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.NonPublic;
+        using (var form = new EngineTuningForm(root, model))
+        {
+            form.CreateControl();
+            List<string> layout = LayoutProblems(form);
+            Assert(layout.Count == 0,
+                "Guard labels keep the tuning layout clean: " +
+                string.Join("; ", layout.ToArray()));
+
+            var guardLabel = (Label)typeof(EngineTuningForm)
+                .GetField("memoryGuardLabel", flags).GetValue(form);
+            var suggestionLabel = (Label)typeof(EngineTuningForm)
+                .GetField("memorySuggestionLabel", flags).GetValue(form);
+            var ramInput = (SetupInput)typeof(EngineTuningForm)
+                .GetField("ramInput", flags).GetValue(form);
+            var lastReserve = (int)typeof(EngineTuningForm)
+                .GetField("LastRamReserveMib", flags).GetValue(form);
+            // The loaded preset is the 128k one (EnsureConfigs writes
+            // ram-reserve-mib 2048 and conversation-cache-disk-mib 4096).
+            Assert(lastReserve == 2048,
+                "The last-known reserve starts at the loaded 2048");
+            // The advice must quote the numbers the live config holds, and
+            // the guard line must explain the soft floor, not a hard exit.
+            string advice = guardLabel.Text + " " + suggestionLabel.Text;
+            Assert(advice.Contains("2048"),
+                "The guard advice quotes the loaded reserve");
+            Assert(advice.Contains("30") &&
+                advice.Contains("会话移到磁盘"),
+                "The guard advice explains the soft-floor park-and-wait");
+            Assert(advice.Contains("清理内存"),
+                "The guard advice leads with the trim lever");
+            Assert(suggestionLabel.Text.Length > 0,
+                "The suggestion label is filled for the loaded config");
+
+            // A mid-typing empty field must not flip the advice to "guard
+            // off"; it keeps explaining the last known reserve.
+            ramInput.Text = "";
+            Assert(guardLabel.Text.Contains("2048") &&
+                guardLabel.Text.Contains("30"),
+                "An empty field falls back to the last known reserve");
+            ramInput.Text = "0";
+            Assert(guardLabel.Text == "",
+                "A zero reserve shows that the guard is off");
+            ramInput.Text = "2048";
+            Assert(guardLabel.Text.Contains("2048") &&
+                guardLabel.Text.Contains("30"),
+                "Restoring the value restores the advice");
+        }
+
+        // --- The control panel footer hint -----------------------------------
+        // The seam takes bytes (total/used) because ServerState is private.
+        // 2.5 GiB used of 4 GiB leaves 1536 MiB free — under the 2048 guard,
+        // so the hint must fire and name it. 4 GiB free is over the guard,
+        // so the hint stays away. The guard figure comes from the fixture's
+        // live config (ram-reserve-mib 2048, no cache floor).
+        using (var panel = new ControlForm(root))
+        {
+            panel.CreateControl();
+            var setGuard = typeof(ControlForm).GetMethod("SetGuardStateForTests",
+                flags);
+            Assert(setGuard != null, "The guard-hint test seam exists");
+
+            setGuard.Invoke(panel, new object[]
+            {
+                4L * 1024 * 1024 * 1024, 2560L * 1024 * 1024
+            });
+            string footer = panel.FooterTextForTests;
+            Assert(footer.Contains("清理内存") && footer.Contains("2048"),
+                "RAM under the guard warns in the footer: [" + footer + "]");
+
+            setGuard.Invoke(panel, new object[]
+            {
+                8L * 1024 * 1024 * 1024, 4L * 1024 * 1024 * 1024
+            });
+            Assert(!panel.FooterTextForTests.Contains("清理内存"),
+                "RAM above the guard leaves the footer alone");
+
+            // No RAM reading at all (Windows telemetry can return null):
+            // the hint stays quiet instead of crying wolf.
+            setGuard.Invoke(panel, new object[] { 0L, 0L });
+            Assert(panel.FooterTextForTests.Length == 0,
+                "An unknown RAM reading leaves the footer silent");
+        }
+    }
+
     // Verifies the reasoning knobs (reasoning-effort, thinking-loop-tokens,
     // thinking-max-codeblocks, reasoning-budget-tokens and answer-room) round-
     // trip through Save/Load, that the config schema stays authoritative even
@@ -3292,6 +3545,7 @@ internal static class RuntimeChecks
             TuningSemantics(Path.Combine(root, "tuning"));
             GuidedPresetChecks(Path.Combine(root, "guided presets"));
             SpecAdvisorChecks(Path.Combine(root, "spec advisor"));
+            MemoryGuardAdvisorChecks(Path.Combine(root, "memory guard"));
             PowerButtonKeeperChecks(Path.Combine(root, "power buttons"));
             ReasoningStrengthChecks(Path.Combine(root, "reasoning"));
             AgentPresetChecks(Path.Combine(root, "agent presets"));

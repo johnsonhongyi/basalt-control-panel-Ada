@@ -210,6 +210,7 @@ namespace BasaltLauncher
         private readonly FlatButton updateButton;
         private readonly LinkLabel launcherUpdateNotice;
         private readonly FlatButton autoStopButton;
+        private readonly FlatButton memoryCleanButton;
         private readonly FlatButton setupButton;
         private readonly ContextChip contextChip;
         private readonly FlatButton modelButton;
@@ -274,11 +275,21 @@ namespace BasaltLauncher
         private bool initialRefreshComplete;
 
         public ControlForm()
+            : this(null)
+        {
+        }
+
+        // Test seam: the suite drives the guard hint against a fixture root
+        // (a real basalt_config.json tree) without touching the user's real
+        // one. A null override keeps the production resolution.
+        internal ControlForm(string rootOverride)
         {
             launcherDir = LauncherStorage.LauncherDirectory;
             prefsPath = LauncherStorage.PrefsWritePath;
             pathsPath = LauncherStorage.PathsWritePath;
-            root = ResolveBasaltRoot();
+            root = string.IsNullOrWhiteSpace(rootOverride)
+                ? ResolveBasaltRoot()
+                : Path.GetFullPath(rootOverride);
             LoadPreferences();
             LoadAutoStopPreference();
             // One-shot migration for builds without the button keeper: seed
@@ -608,6 +619,19 @@ namespace BasaltLauncher
             Controls.Add(autoStopButton);
             UpdateAutoStopButton();
 
+            // The reserve is a soft floor, not an exit: this button is the
+            // first lever when free RAM dips under it. POST /v1/trim moves
+            // parked conversations to disk and gives the working set back
+            // without reloading the model. ApplyResponsiveLayout repositions
+            // it with the rest of the footer row.
+            memoryCleanButton = MakeButton(UiLanguage.T("清理内存", "Clean memory"),
+                484, 444, 84, Color.FromArgb(15, 21, 29), Color.FromArgb(146, 158, 172));
+            memoryCleanButton.BorderColor = Color.Transparent;
+            memoryCleanButton.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
+            memoryCleanButton.Height = 26;
+            memoryCleanButton.Click += async delegate { await OnCleanMemoryClickAsync(); };
+            Controls.Add(memoryCleanButton);
+
             footerLabel = new Label();
             footerLabel.AutoSize = false;
             // Long status lines wrap to a second line instead of being clipped
@@ -808,8 +832,9 @@ namespace BasaltLauncher
             autoStopButton.SetBounds(Px(364), footerY, Px(112), Px(26));
             int setupX = clientWidth - Px(28) - Px(110);
             setupButton.SetBounds(setupX, footerY, Px(110), Px(26));
-            footerLabel.SetBounds(Px(484), footerY - Px(8),
-                Math.Max(Px(20), setupX - Px(8) - Px(484)), Px(34));
+            memoryCleanButton.SetBounds(Px(484), footerY, Px(84), Px(26));
+            footerLabel.SetBounds(Px(484) + Px(84) + Px(8), footerY - Px(8),
+                Math.Max(Px(20), setupX - Px(8) - Px(484) - Px(84) - Px(8)), Px(34));
         }
 
         private static void SetMetricBounds(Control control, int x, int y, int width, int height)
@@ -1594,7 +1619,167 @@ namespace BasaltLauncher
             backgroundMetric.Ratio = loaded ? contextRatio : 0;
             UpdateSparkMetric(cpuMetric, state.CpuPercent, FormatPercent(state.CpuPercent), 100);
             UpdateGpuMetrics(state);
-            footerLabel.Text = "";
+            UpdateMemoryGuardFooter(state);
+        }
+
+        // Guard figures for the footer hint. The tuning dialog can change
+        // them while the service runs, so the cache is keyed on the config
+        // file's last-write time and a flip in "free RAM under the guard"
+        // rewrites the footer immediately.
+        private string memoryGuardCachePath;
+        private DateTime memoryGuardCacheTime;
+        private int memoryGuardCacheReserve = MemoryGuardAdvisor.DefaultRamReserveMib;
+        private int memoryGuardCacheMinFree = -1;
+        private bool memoryGuardBelowLast;
+
+        /// <summary>
+        /// Shows the reserve state in the footer when free RAM dips under the
+        /// guard. The guard is the larger of ram-reserve-mib and
+        /// conversation-cache-min-free-mib, both read from the live config.
+        /// /metrics RAM fields are bytes and may be null on Windows (the
+        /// telemetry fallback reads /proc/meminfo), so RamTotal == 0 means
+        /// "unknown" and the hint stays quiet instead of crying wolf.
+        /// </summary>
+        private void UpdateMemoryGuardFooter(ServerState state)
+        {
+            if (state == null || state.RamTotal <= 0)
+            {
+                // No RAM reading (Windows telemetry can return null): never
+                // infer "0 free" — the guard hint stays silent.
+                memoryGuardBelowLast = false;
+                return;
+            }
+            long freeMib = (long)((state.RamTotal - state.RamUsed) / (1024d * 1024d));
+            int reserve = ReadGuardReserve();
+            int minFree = ReadGuardMinFree();
+            int guard = MemoryGuardAdvisor.EffectiveGuard(reserve, minFree);
+            bool below = guard > 0 && freeMib < guard;
+            if (!below && memoryGuardBelowLast)
+            {
+                // RAM recovered; the hint must not linger.
+                footerLabel.Text = "";
+                footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
+                memoryGuardBelowLast = false;
+                return;
+            }
+            if (!below)
+            {
+                // Still above the guard: leave whatever the last refresh
+                // wrote (the clean-memory result, a wizard note, …) alone.
+                return;
+            }
+            memoryGuardBelowLast = true;
+            int critical = MemoryGuardAdvisor.CriticalFloor(guard);
+            string message = freeMib < critical
+                ? UiLanguage.T("内存紧张：" + freeMib + " MiB 可用，低于硬底线 " + critical +
+                    " MiB，请求可能被停。点「清理内存」先腾 RAM。",
+                    "RAM tight: " + freeMib + " MiB free, under the " + critical +
+                    " MiB hard floor; requests may stop. Hit “Clean memory” first.")
+                : UiLanguage.T("内存低于预留：" + freeMib + " MiB 可用 < 预留 " + guard +
+                    " MiB。引擎会先移会话到磁盘；点「清理内存」可立即腾出。",
+                    "RAM under the reserve: " + freeMib + " MiB free < " + guard +
+                    " MiB. The engine parks conversations to disk; hit “Clean memory” to free it now.");
+            footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+            footerLabel.Text = message;
+        }
+
+        // Test seam: the guard hint is driven purely by the RAM figures, so
+        // the suite can pin both branches without a live service. ServerState
+        // is private, so the figures travel as bytes (total/used).
+        internal void SetGuardStateForTests(long ramTotalBytes, long ramUsedBytes)
+        {
+            var state = new ServerState
+            {
+                RamTotal = ramTotalBytes,
+                RamUsed = ramUsedBytes
+            };
+            UpdateMemoryGuardFooter(state);
+        }
+
+        internal string FooterTextForTests
+        {
+            get { return footerLabel.Text; }
+        }
+
+        /// <summary>
+        /// ram-reserve-mib of the live config, cached per file mtime. Falls
+        /// back to the engine default (2048) when no config can be read.
+        /// </summary>
+        private int ReadGuardReserve()
+        {
+            EngineTuning tuning = LoadTuningCached();
+            return tuning != null ? tuning.RamReserveMib
+                : MemoryGuardAdvisor.DefaultRamReserveMib;
+        }
+
+        private int ReadGuardMinFree()
+        {
+            EngineTuning tuning = LoadTuningCached();
+            return tuning != null ? tuning.ConversationMinFreeMib : -1;
+        }
+
+        private EngineTuning LoadTuningCached()
+        {
+            string path = string.IsNullOrWhiteSpace(root)
+                ? null : Path.Combine(root, "basalt_config.json");
+            if (path == null || !File.Exists(path))
+            {
+                path = string.IsNullOrWhiteSpace(root) ? null : FindAnyPresetConfig(root);
+            }
+            if (path == null)
+            {
+                return null;
+            }
+            DateTime stamp;
+            try
+            {
+                stamp = File.GetLastWriteTimeUtc(path);
+            }
+            catch
+            {
+                return null;
+            }
+            if (string.Equals(memoryGuardCachePath, path, StringComparison.OrdinalIgnoreCase) &&
+                memoryGuardCacheTime == stamp)
+            {
+                var cached = new EngineTuning
+                {
+                    RamReserveMib = memoryGuardCacheReserve,
+                    ConversationMinFreeMib = memoryGuardCacheMinFree
+                };
+                return cached;
+            }
+            EngineTuning tuning;
+            try
+            {
+                tuning = EngineTuning.Load(root, selectedModelPath, selectedModelAlias);
+            }
+            catch
+            {
+                tuning = null;
+            }
+            if (tuning == null)
+            {
+                return null;
+            }
+            memoryGuardCachePath = path;
+            memoryGuardCacheTime = stamp;
+            memoryGuardCacheReserve = tuning.RamReserveMib;
+            memoryGuardCacheMinFree = tuning.ConversationMinFreeMib;
+            return tuning;
+        }
+
+        private static string FindAnyPresetConfig(string root)
+        {
+            for (int i = 0; i < SetupWizardForm.ContextConfigs.Length; i++)
+            {
+                string path = Path.Combine(root, SetupWizardForm.ContextConfigs[i]);
+                if (File.Exists(path))
+                {
+                    return path;
+                }
+            }
+            return null;
         }
 
         private void SetInitializingState()
@@ -2937,6 +3122,102 @@ namespace BasaltLauncher
             catch
             {
             }
+        }
+
+        /// <summary>
+        /// POST /v1/trim: park conversations to disk and return the working
+        /// set without reloading the model. 200 = {before_mib, after_mib};
+        /// 409 = busy (the engine trims itself while a request runs);
+        /// 503/0 = the engine is gone. The footer carries the outcome so the
+        /// user sees it where the guard warnings appear.
+        /// </summary>
+        private async Task OnCleanMemoryClickAsync()
+        {
+            if (memoryCleanButton == null || busy)
+            {
+                return;
+            }
+            memoryCleanButton.Enabled = false;
+            try
+            {
+                PostResult result = await Task.Run(() => PostJson("/v1/trim", "{}"));
+                if (result.Status == 200)
+                {
+                    long before = 0;
+                    long after = 0;
+                    long.TryParse(ExtractTrimValue(result.Body, "before_mib"),
+                        out before);
+                    long.TryParse(ExtractTrimValue(result.Body, "after_mib"),
+                        out after);
+                    string message = after > 0
+                        ? UiLanguage.T("内存已清理：" + before + " → " + after + " MiB",
+                            "Memory cleaned: " + before + " -> " + after + " MiB")
+                        : UiLanguage.T("内存已清理", "Memory cleaned");
+                    footerLabel.ForeColor = Color.FromArgb(78, 211, 154);
+                    footerLabel.Text = message;
+                    DiagnosticsLog.Info(DiagnosticsArea.Service, "清理内存", "完成",
+                        message);
+                }
+                else if (result.Status == 409)
+                {
+                    footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
+                    footerLabel.Text = UiLanguage.T(
+                        "请求运行中：引擎会自行清理，稍后再点即可。",
+                        "A request is running: the engine trims itself; try again shortly.");
+                }
+                else
+                {
+                    footerLabel.ForeColor = Color.FromArgb(219, 132, 132);
+                    footerLabel.Text = result.Status == 503
+                        ? UiLanguage.T("引擎未就绪，清理已跳过。",
+                            "The engine is not ready; trim skipped.")
+                        : UiLanguage.T("清理失败：服务不可达。",
+                            "Clean failed: the service is unreachable.");
+                }
+            }
+            finally
+            {
+                memoryCleanButton.Enabled = true;
+            }
+        }
+
+        /// <summary>
+        /// Reads one integer out of a small JSON object without pulling in a
+        /// serializer: {"before_mib":123,"after_mib":456}.
+        /// </summary>
+        private static string ExtractTrimValue(string body, string key)
+        {
+            if (string.IsNullOrEmpty(body))
+            {
+                return null;
+            }
+            int at = body.IndexOf("\"" + key + "\"", StringComparison.Ordinal);
+            if (at < 0)
+            {
+                return null;
+            }
+            int colon = body.IndexOf(':', at + key.Length + 2);
+            if (colon < 0)
+            {
+                return null;
+            }
+            int start = colon + 1;
+            while (start < body.Length && (body[start] == ' ' || body[start] == '\t'))
+            {
+                start++;
+            }
+            int end = start;
+            while (end < body.Length && char.IsDigit(body[end]))
+            {
+                end++;
+            }
+            return end > start ? body.Substring(start, end - start) : null;
+        }
+
+        // Test seam: the trim response parser is static and side-effect free.
+        internal static string TrimValueForTests(string body, string key)
+        {
+            return ExtractTrimValue(body, key);
         }
 
         private async Task CheckAutoStopAsync()
