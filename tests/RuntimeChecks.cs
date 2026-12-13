@@ -2018,6 +2018,12 @@ internal static class RuntimeChecks
         Assert(!BasaltUpdateChecker.UpdateActionable("v0.7.2-ada.7", "v0.7.2", false) &&
             BasaltUpdateChecker.UpdateActionable("v0.7.2-ada.7", "v0.7.2", true),
             "an engine unpacked by hand compares equal, so the Ada-build offer must trigger the download");
+        Assert(BasaltUpdateChecker.MissingBuildMarkerOffer("v0.7.2-ada.7", "v0.7.2") &&
+            !BasaltUpdateChecker.MissingBuildMarkerOffer("v0.7.2-ada.7", "v0.7.2-ada.6") &&
+            !BasaltUpdateChecker.MissingBuildMarkerOffer("v0.7.3", "v0.7.2") &&
+            !BasaltUpdateChecker.MissingBuildMarkerOffer("v0.7.2-ada.7", "") &&
+            !BasaltUpdateChecker.MissingBuildMarkerOffer("", "v0.7.2"),
+            "the mark-as-installed offer appears only for a build-marker-less engine at the latest Ada tag");
         bool refusedUpstream = false;
         try
         {

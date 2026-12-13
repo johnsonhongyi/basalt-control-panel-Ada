@@ -3975,7 +3975,7 @@ namespace BasaltLauncher
             if (BasaltUpdateChecker.UpdateActionable(latestReleaseTag,
                     localBasaltVersion, basaltUpdateAvailable))
             {
-                await RunOnlineUpdateAsync(latestReleaseTag);
+                await StartOfferedUpdateAsync();
                 return;
             }
             await CheckForUpdatesAsync(true);
@@ -3985,8 +3985,57 @@ namespace BasaltLauncher
             // install instead of making the user click a second time.
             if (basaltUpdateAvailable && !string.IsNullOrWhiteSpace(latestReleaseTag))
             {
-                await RunOnlineUpdateAsync(latestReleaseTag);
+                await StartOfferedUpdateAsync();
             }
+        }
+
+        /// <summary>
+        /// Starts the offered engine update. When the local engine was
+        /// unpacked by hand it carries no .basalt-build marker, so ask first:
+        /// download the latest build, or just remember the latest tag as the
+        /// installed one without downloading anything.
+        /// </summary>
+        private async Task StartOfferedUpdateAsync()
+        {
+            string tag = latestReleaseTag;
+            if (string.IsNullOrWhiteSpace(tag))
+            {
+                return;
+            }
+            if (BasaltUpdateChecker.MissingBuildMarkerOffer(tag, localBasaltVersion))
+            {
+                DialogResult answer = MessageBox.Show(this,
+                    "检测到当前引擎没有构建标记（.basalt-build），可能是手动解压安装的。\n" +
+                    "引擎版本号不含构建号，控制台无法确认磁盘上是哪个 -ada.N 构建。\n\n" +
+                    "最新 Ada 版本：" + tag + "\n\n" +
+                    "· 点“是”：下载并安装 " + tag + "（自动校验并重启服务）\n" +
+                    "· 点“否”：我已手动安装了 " + tag + "，只写入标记，不下载\n" +
+                    "· 点“取消”：暂不处理\n\n继续吗？",
+                    "Basalt 控制台 · 引擎构建标记",
+                    MessageBoxButtons.YesNoCancel,
+                    MessageBoxIcon.Question);
+                if (answer == DialogResult.Cancel)
+                {
+                    return;
+                }
+                if (answer == DialogResult.No)
+                {
+                    BasaltUpdateChecker.WriteBuildMarker(root, tag);
+                    localBasaltVersion = tag;
+                    basaltUpdateAvailable = false;
+                    SavePreferences();
+                    ApplyBasaltVersionLabel();
+                    RefreshUpdateNotice();
+                    if (footerLabel != null)
+                    {
+                        footerLabel.ForeColor = Color.FromArgb(78, 211, 154);
+                        footerLabel.Text = "已将当前引擎标记为 " + tag +
+                            "，不会再提示更新。";
+                    }
+                    return;
+                }
+            }
+            await RunOnlineUpdateAsync(tag);
         }
 
         private async Task OnLauncherUpdateButtonClickAsync()
@@ -8793,6 +8842,22 @@ namespace BasaltLauncher
             }
             return offerAvailable && IsAdaTag(latestTag) &&
                 AdaBuildNumberOf(localVersion) < 0;
+        }
+
+        /// <summary>
+        /// True when the newest release is an Ada build but the local engine
+        /// carries no -ada.N build number and is not behind it. That is the
+        /// signature of a hand-unpacked install: the engine prints only
+        /// "v0.7.2", so the console cannot know which -ada.N is on disk and
+        /// should offer to remember it instead of silently reinstalling.
+        /// </summary>
+        public static bool MissingBuildMarkerOffer(string latestTag, string localVersion)
+        {
+            return !string.IsNullOrWhiteSpace(latestTag) &&
+                !string.IsNullOrWhiteSpace(localVersion) &&
+                IsAdaTag(latestTag) &&
+                AdaBuildNumberOf(localVersion) < 0 &&
+                CompareVersions(latestTag, localVersion) <= 0;
         }
 
         /// <summary>
