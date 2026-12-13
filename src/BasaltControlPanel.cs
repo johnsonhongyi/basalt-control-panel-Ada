@@ -3972,14 +3972,21 @@ namespace BasaltLauncher
             {
                 return;
             }
-            if (!string.IsNullOrWhiteSpace(latestReleaseTag) &&
-                (string.IsNullOrWhiteSpace(localBasaltVersion) ||
-                 BasaltUpdateChecker.CompareVersions(latestReleaseTag, localBasaltVersion) > 0))
+            if (BasaltUpdateChecker.UpdateActionable(latestReleaseTag,
+                    localBasaltVersion, basaltUpdateAvailable))
             {
                 await RunOnlineUpdateAsync(latestReleaseTag);
                 return;
             }
             await CheckForUpdatesAsync(true);
+            // One-click flow: when the check just above found something
+            // installable (including the "install Ada build" offer for a
+            // locally unpacked engine), go straight into the download and
+            // install instead of making the user click a second time.
+            if (basaltUpdateAvailable && !string.IsNullOrWhiteSpace(latestReleaseTag))
+            {
+                await RunOnlineUpdateAsync(latestReleaseTag);
+            }
         }
 
         private async Task OnLauncherUpdateButtonClickAsync()
@@ -8759,6 +8766,33 @@ namespace BasaltLauncher
         private static int AdaBuildNumber(string tag)
         {
             return AdaBuildNumberOf(tag);
+        }
+
+        /// <summary>
+        /// True when clicking the version button should start downloading the
+        /// offered release. A locally unpacked engine without a .basalt-build
+        /// marker prints only "v0.7.2", which compares equal to any
+        /// v0.7.2-ada.N; the "install Ada build" offer state therefore has to
+        /// trigger the update as well, otherwise the button re-checks forever
+        /// and never downloads.
+        /// </summary>
+        public static bool UpdateActionable(string latestTag, string localVersion,
+            bool offerAvailable)
+        {
+            if (string.IsNullOrWhiteSpace(latestTag))
+            {
+                return false;
+            }
+            if (string.IsNullOrWhiteSpace(localVersion))
+            {
+                return true;
+            }
+            if (CompareVersions(latestTag, localVersion) > 0)
+            {
+                return true;
+            }
+            return offerAvailable && IsAdaTag(latestTag) &&
+                AdaBuildNumberOf(localVersion) < 0;
         }
 
         /// <summary>

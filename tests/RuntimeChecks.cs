@@ -2010,6 +2010,14 @@ internal static class RuntimeChecks
             BasaltUpdateChecker.CompareVersions("v0.7.2-ada.7", "v0.7.2-ada.6") > 0 &&
             BasaltUpdateChecker.CompareVersions("v0.7.3", "v0.7.2-ada.6") > 0,
             "Ada build numbers compare inside the same upstream version");
+        Assert(!BasaltUpdateChecker.UpdateActionable("", "v0.7.2", false) &&
+            BasaltUpdateChecker.UpdateActionable("v0.7.2-ada.7", "", false) &&
+            BasaltUpdateChecker.UpdateActionable("v0.7.3", "v0.7.2-ada.7", false) &&
+            !BasaltUpdateChecker.UpdateActionable("v0.7.2-ada.7", "v0.7.2-ada.7", false),
+            "a newer tag or an empty local version always triggers the update");
+        Assert(!BasaltUpdateChecker.UpdateActionable("v0.7.2-ada.7", "v0.7.2", false) &&
+            BasaltUpdateChecker.UpdateActionable("v0.7.2-ada.7", "v0.7.2", true),
+            "an engine unpacked by hand compares equal, so the Ada-build offer must trigger the download");
         bool refusedUpstream = false;
         try
         {
