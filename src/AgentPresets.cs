@@ -68,6 +68,24 @@ namespace BasaltLauncher
             }
         }
 
+        // The user's REAL WorkBuddy app keeps its custom-model list in
+        // ~/.workbuddy-ai/models.json; ~/.workbuddy/models.json is the old
+        // location (and what this code wrote until now). The user reported
+        // the custom entry out of sync — the app had rewritten
+        // .workbuddy-ai\models.json with a stale id and a missing "none"
+        // tier while the presets kept updating the legacy file. Every
+        // WorkBuddy read/write therefore covers BOTH files: the real one
+        // first, the legacy one second.
+        private static string WorkBuddyLegacyConfig()
+        {
+            return Path.Combine(Home, ".workbuddy", "models.json");
+        }
+
+        private static string WorkBuddyAiConfig()
+        {
+            return Path.Combine(Home, ".workbuddy-ai", "models.json");
+        }
+
         // Codex reads ~/.codex/config.toml; the CODEX_HOME environment
         // variable overrides it, exactly like DSH_HOME does for DSH.
         private static string CodexHome
@@ -181,16 +199,30 @@ namespace BasaltLauncher
                 }
                 default:
                 {
+                    // Both locations are real: .workbuddy-ai is the live app
+                    // config, .workbuddy is the legacy one. The state must
+                    // describe the file the app actually reads.
                     string root = Path.Combine(Home, ".workbuddy");
-                    string config = Path.Combine(root, "models.json");
-                    info.Installed = Directory.Exists(root) || FindShortcut("WorkBuddy") != null;
-                    bool hasBasalt;
-                    info.Ready = IsWorkBuddyConfigured(config, out hasBasalt);
+                    string aiRoot = Path.Combine(Home, ".workbuddy-ai");
+                    info.Installed = Directory.Exists(root) ||
+                        Directory.Exists(aiRoot) ||
+                        FindShortcut("WorkBuddy") != null;
+                    // "Ready" means the file the app reads (.workbuddy-ai)
+                    // carries a current Basalt entry. A legacy-only config
+                    // counts as installed-but-not-ready, so 一键配置 can
+                    // migrate it.
+                    info.Ready = IsWorkBuddyConfigured(WorkBuddyAiConfig());
+                    bool aiHasBasalt;
+                    bool legacyHasBasalt;
+                    bool hasBasalt = IsWorkBuddyConfigured(WorkBuddyAiConfig(),
+                        out aiHasBasalt) ||
+                        IsWorkBuddyConfigured(WorkBuddyLegacyConfig(),
+                            out legacyHasBasalt);
                     info.HasBasalt = hasBasalt;
-                    info.State = info.Ready ? "已配置" : (info.HasBasalt ? "待更新" : "未配置");
+                    info.State = info.Ready ? "已配置" : (hasBasalt ? "待更新" : "未配置");
                     info.Detail = info.Ready
                         ? "已指向本机 Basalt"
-                        : (info.HasBasalt ? "Basalt 模型端口待更新" : "尚未写入 Basalt 模型");
+                        : (hasBasalt ? "Basalt 模型端口待更新" : "尚未写入 Basalt 模型");
                     break;
                 }
             }
@@ -294,7 +326,10 @@ namespace BasaltLauncher
             }
 
             RetargetFile(FindDshConfig(), oldPort, newPort);
-            RetargetWorkBuddy(Path.Combine(Home, ".workbuddy", "models.json"), oldPort, newPort);
+            // Both WorkBuddy locations: the app reads .workbuddy-ai, the
+            // legacy file is kept in step.
+            RetargetWorkBuddy(WorkBuddyAiConfig(), oldPort, newPort);
+            RetargetWorkBuddy(WorkBuddyLegacyConfig(), oldPort, newPort);
             RetargetCodex(CodexConfig(), oldPort, newPort);
             RetargetAntigravity(AntigravityConfig(), oldPort, newPort);
         }
@@ -390,27 +425,29 @@ namespace BasaltLauncher
 
         private static AgentPresetOutcome ConfigureWorkBuddy(string baseUrl, string apiKey, string model)
         {
-            string root = Path.Combine(Home, ".workbuddy");
-            if (!Directory.Exists(root) && FindShortcut("WorkBuddy") == null)
+            // The app reads .workbuddy-ai\models.json; the legacy
+            // .workbuddy\models.json is kept in step so both locations agree.
+            // Neither directory has to exist yet — a missing one is created
+            // when its file is written, and the shortcut check only gates the
+            // "not installed" verdict.
+            string aiRoot = Path.Combine(Home, ".workbuddy-ai");
+            string legacyRoot = Path.Combine(Home, ".workbuddy");
+            if (!Directory.Exists(aiRoot) && !Directory.Exists(legacyRoot) &&
+                FindShortcut("WorkBuddy") == null)
             {
                 return NotInstalled("WorkBuddy");
             }
 
-            string file = Path.Combine(root, "models.json");
-            if (!Directory.Exists(root))
-            {
-                return new AgentPresetOutcome
-                {
-                    Applied = false,
-                    Message = "WorkBuddy 还没生成配置，请先启动一次软件再试。"
-                };
-            }
-
             var serializer = new JavaScriptSerializer();
+            // Prefer the live file as the source of truth; fall back to the
+            // legacy one so a pre-migration install is upgraded in place
+            // instead of getting a duplicate entry.
+            string sourceFile = File.Exists(WorkBuddyAiConfig())
+                ? WorkBuddyAiConfig() : WorkBuddyLegacyConfig();
             var models = new ArrayList();
-            if (File.Exists(file))
+            if (File.Exists(sourceFile))
             {
-                object parsed = serializer.DeserializeObject(File.ReadAllText(file));
+                object parsed = serializer.DeserializeObject(File.ReadAllText(sourceFile));
                 IList parsedList = parsed as IList;
                 if (parsedList == null)
                 {
@@ -492,7 +529,28 @@ namespace BasaltLauncher
             target["maxInputTokens"] = 524000;
             target["maxOutputTokens"] = 65536;
 
-            if (File.Exists(file))
+            string serialized = serializer.Serialize(models);
+            WriteWorkBuddyFile(WorkBuddyAiConfig(), aiRoot, serialized,
+                File.Exists(WorkBuddyAiConfig()));
+            WriteWorkBuddyFile(WorkBuddyLegacyConfig(), legacyRoot, serialized,
+                File.Exists(WorkBuddyLegacyConfig()));
+
+            return new AgentPresetOutcome
+            {
+                Applied = true,
+                Message = "WorkBuddy 已配置：图片识别、思考已开启，默认最高思考等级；重启软件后生效。"
+            };
+        }
+
+        // Writes one of the two WorkBuddy model files. The live
+        // .workbuddy-ai file is what the app reads, so it is written first
+        // and its backup taken before the overwrite; the legacy file is kept
+        // in step. A file that does not exist yet is created with its parent
+        // directory; an existing one is backed up first.
+        private static void WriteWorkBuddyFile(string file, string root,
+            string serialized, bool exists)
+        {
+            if (exists)
             {
                 Backup(file);
             }
@@ -500,13 +558,7 @@ namespace BasaltLauncher
             {
                 Directory.CreateDirectory(root);
             }
-            WriteUtf8(file, serializer.Serialize(models));
-
-            return new AgentPresetOutcome
-            {
-                Applied = true,
-                Message = "WorkBuddy 已配置：图片识别、思考已开启，默认最高思考等级；重启软件后生效。"
-            };
+            WriteUtf8(file, serialized);
         }
 
         private static AgentPresetOutcome PrepareQoder(string baseUrl, string apiKey, string model)
@@ -1259,29 +1311,62 @@ namespace BasaltLauncher
 
         private static AgentPresetOutcome UndoWorkBuddy()
         {
-            string file = Path.Combine(Home, ".workbuddy", "models.json");
-            if (!File.Exists(file))
+            // Remove the Basalt entry from BOTH locations. The live
+            // .workbuddy-ai file is what the app reads; the legacy one is
+            // kept in step. A file that is missing or holds no Basalt entry
+            // is simply skipped — only a removal somewhere counts.
+            var serializer = new JavaScriptSerializer();
+            bool removed = RemoveBasaltFromWorkBuddyFile(WorkBuddyAiConfig(),
+                serializer, out removed);
+            bool legacyRemoved = RemoveBasaltFromWorkBuddyFile(
+                WorkBuddyLegacyConfig(), serializer, out legacyRemoved);
+            if (!removed && !legacyRemoved)
             {
                 return new AgentPresetOutcome
                 {
                     Applied = false,
-                    Message = "没有找到 WorkBuddy 配置，未做修改。"
+                    Message = File.Exists(WorkBuddyAiConfig()) ||
+                        File.Exists(WorkBuddyLegacyConfig())
+                        ? "当前没有可取消的 Basalt 模型。"
+                        : "没有找到 WorkBuddy 配置，未做修改。"
                 };
             }
 
-            var serializer = new JavaScriptSerializer();
-            var parsed = serializer.DeserializeObject(File.ReadAllText(file)) as IList;
+            return new AgentPresetOutcome
+            {
+                Applied = true,
+                Message = "已取消接入，重启软件后生效。"
+            };
+        }
+
+        // Strips every Basalt entry from one models.json. Returns true when
+        // at least one entry was removed and the file was rewritten; a
+        // missing or unparsable file counts as "nothing to remove" rather
+        // than an error. `removed` reports the same outcome for the caller
+        // that aggregates both files.
+        private static bool RemoveBasaltFromWorkBuddyFile(string file,
+            JavaScriptSerializer serializer, out bool removed)
+        {
+            removed = false;
+            if (!File.Exists(file))
+            {
+                return false;
+            }
+            IList parsed;
+            try
+            {
+                parsed = serializer.DeserializeObject(File.ReadAllText(file)) as IList;
+            }
+            catch
+            {
+                return false;
+            }
             if (parsed == null)
             {
-                return new AgentPresetOutcome
-                {
-                    Applied = false,
-                    Message = "WorkBuddy 配置格式异常，未做修改。"
-                };
+                return false;
             }
 
             var kept = new ArrayList();
-            bool removed = false;
             foreach (object item in parsed)
             {
                 var entry = item as Dictionary<string, object>;
@@ -1298,20 +1383,12 @@ namespace BasaltLauncher
 
             if (!removed)
             {
-                return new AgentPresetOutcome
-                {
-                    Applied = false,
-                    Message = "当前没有可取消的 Basalt 模型。"
-                };
+                return false;
             }
 
             Backup(file);
             WriteUtf8(file, serializer.Serialize(kept));
-            return new AgentPresetOutcome
-            {
-                Applied = true,
-                Message = "已取消接入，重启软件后生效。"
-            };
+            return true;
         }
 
         // -----------------------------------------------------------------

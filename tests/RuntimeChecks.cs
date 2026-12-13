@@ -3814,6 +3814,10 @@ internal static class RuntimeChecks
         }
 
         // --- WorkBuddy ---
+        // The app reads ~/.workbuddy-ai/models.json; ~/.workbuddy/models.json
+        // is the legacy location. 一键配置 must write BOTH so the two never
+        // disagree again (the user's reported drift: the live file kept a
+        // stale id and a missing "none" tier while the legacy file moved on).
         string wbHome = Path.Combine(root, "wb-home");
         Directory.CreateDirectory(Path.Combine(wbHome, ".workbuddy"));
         Environment.SetEnvironmentVariable("WORKBUDDY_HOME", wbHome);
@@ -3833,10 +3837,92 @@ internal static class RuntimeChecks
                 modelsJson.Contains("xhigh") && modelsJson.Contains("max") &&
                 modelsJson.Contains("\"canDisableThinking\":true"),
                 "WorkBuddy reasoning mirrors the server's six effort tiers");
+            // The live file the app reads gets the same content, even though
+            // neither .workbuddy-ai existed before.
+            string aiJson = File.ReadAllText(
+                Path.Combine(wbHome, ".workbuddy-ai", "models.json"));
+            Assert(aiJson == modelsJson,
+                "WorkBuddy configure writes the live .workbuddy-ai file too");
 
             var wbAfter = AgentPresets.Inspect(AgentPresetKind.WorkBuddy);
             Assert(wbAfter.Ready && wbAfter.HasBasalt,
                 "WorkBuddy reports ready after configure");
+
+            // A live file the app rewrote with a stale entry — a different id
+            // (an older alias) and a truncated tier list — is upgraded in
+            // place: the Basalt URL is what identifies the entry, so the id
+            // is rewritten to the current one and the six tiers restored.
+            File.WriteAllText(Path.Combine(wbHome, ".workbuddy-ai", "models.json"),
+                "[{\"id\":\"Qwen4-35B-A3B-old\",\"name\":\"Qwen4-35B-A3B-old\"," +
+                "\"vendor\":\"Custom\",\"url\":\"" + baseUrl + "\",\"apiKey\":\"local\"," +
+                "\"supportsToolCall\":true,\"supportsImages\":true," +
+                "\"supportsReasoning\":true,\"useCustomProtocol\":false," +
+                "\"reasoning\":{\"supportedEfforts\":[\"low\",\"medium\",\"max\"]}}]");
+            var wbDrift = AgentPresets.Inspect(AgentPresetKind.WorkBuddy);
+            Assert(!wbDrift.Ready,
+                "A live file missing the effort tiers reports not ready");
+            var wbRealign = AgentPresets.Configure(AgentPresetKind.WorkBuddy,
+                baseUrl, "local", model);
+            Assert(wbRealign.Applied, "WorkBuddy realigns a drifted live file: " + wbRealign.Message);
+            string drifted = File.ReadAllText(
+                Path.Combine(wbHome, ".workbuddy-ai", "models.json"));
+            Assert(drifted.Contains("\"none\"") &&
+                drifted.Contains("\"canDisableThinking\":true") &&
+                !drifted.Contains("-old"),
+                "Realign replaces the stale id and restores the six tiers");
+            Assert(drifted.Contains("\"id\":\"" + model + "\""),
+                "Realign writes the current model id");
+            Assert(File.ReadAllText(
+                Path.Combine(wbHome, ".workbuddy", "models.json")) == drifted,
+                "The legacy file follows the realigned live file");
+
+            // Undo removes the Basalt entry from BOTH files.
+            var wbUndo = AgentPresets.Undo(AgentPresetKind.WorkBuddy);
+            Assert(wbUndo.Applied, "WorkBuddy undo removes the Basalt entry: " + wbUndo.Message);
+            string afterUndo = File.ReadAllText(
+                Path.Combine(wbHome, ".workbuddy-ai", "models.json"));
+            Assert(afterUndo == "[]" &&
+                File.ReadAllText(Path.Combine(wbHome, ".workbuddy", "models.json")) == "[]",
+                "WorkBuddy undo empties the Basalt entry in both files");
+            var wbUndone = AgentPresets.Inspect(AgentPresetKind.WorkBuddy);
+            Assert(!wbUndone.Ready && !wbUndone.HasBasalt,
+                "WorkBuddy reports nothing after undo");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("WORKBUDDY_HOME", null);
+        }
+
+        // A legacy-only install (the pre-migration shape) is detected and
+        // migrated by 一键配置, not duplicated: the live file is created from
+        // the legacy content and both agree afterwards.
+        string wbLegacyHome = Path.Combine(root, "wb-legacy-home");
+        Directory.CreateDirectory(Path.Combine(wbLegacyHome, ".workbuddy"));
+        Environment.SetEnvironmentVariable("WORKBUDDY_HOME", wbLegacyHome);
+        try
+        {
+            File.WriteAllText(Path.Combine(wbLegacyHome, ".workbuddy", "models.json"),
+                "[{\"id\":\"Qwen4-35B-A3B\",\"name\":\"Qwen4-35B-A3B\"," +
+                "\"vendor\":\"Custom\",\"url\":\"" + baseUrl + "\",\"apiKey\":\"local\"," +
+                "\"supportsToolCall\":true,\"supportsImages\":true," +
+                "\"supportsReasoning\":true,\"useCustomProtocol\":false," +
+                "\"reasoning\":{\"defaultEffort\":\"max\"," +
+                "\"supportedEfforts\":[\"low\",\"high\",\"max\"]}}]");
+            var legacy = AgentPresets.Inspect(AgentPresetKind.WorkBuddy);
+            Assert(legacy.Installed && legacy.HasBasalt && !legacy.Ready,
+                "A legacy-only config is installed but not ready (live file missing)");
+            var migrated = AgentPresets.Configure(AgentPresetKind.WorkBuddy,
+                baseUrl, "local", model);
+            Assert(migrated.Applied, "WorkBuddy migrates a legacy-only config: " + migrated.Message);
+            string legacyAfter = File.ReadAllText(
+                Path.Combine(wbLegacyHome, ".workbuddy-ai", "models.json"));
+            Assert(legacyAfter.Contains("none") &&
+                legacyAfter.Contains("\"canDisableThinking\":true") &&
+                legacyAfter.Contains("http://127.0.0.1:" + ServerEndpoint.Port + "/v1"),
+                "Migration upgrades the legacy entry in the live file");
+            var migratedInfo = AgentPresets.Inspect(AgentPresetKind.WorkBuddy);
+            Assert(migratedInfo.Ready,
+                "WorkBuddy reports ready after migrating a legacy config");
         }
         finally
         {
