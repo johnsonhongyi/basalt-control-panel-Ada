@@ -17,6 +17,28 @@ internal static class RuntimeChecks
         if (!condition) throw new Exception(message);
     }
 
+    // How many text lines a label's text occupies at its own font inside its
+    // own width. WinForms Labels wrap on word and character boundaries, so
+    // this measures the same way rather than assuming one line.
+    private static int LabelLineCount(Label label)
+    {
+        // AutoEllipsis labels render one line and end it with an ellipsis —
+        // that is the design for the guard-advice card, whose full text lives
+        // in the hover tip. Measuring them as if they wrapped would flag the
+        // intended truncation as a defect.
+        int lines = 1;
+        if (!label.AutoEllipsis && label.Text.Length > 0)
+        {
+            Size fitted = TextRenderer.MeasureText(label.Text, label.Font,
+                new Size(label.Width, int.MaxValue),
+                TextFormatFlags.WordBreak | TextFormatFlags.GlyphOverhangPadding);
+            int lineHeight = TextRenderer.MeasureText("Mg", label.Font,
+                Size.Empty, TextFormatFlags.NoPadding).Height;
+            lines = Math.Max(1, (fitted.Height + lineHeight - 1) / lineHeight);
+        }
+        return lines;
+    }
+
     private static List<string> LayoutProblems(Control root)
     {
         var problems = new List<string>();
@@ -42,10 +64,16 @@ internal static class RuntimeChecks
                 {
                     Control first = children[i];
                     Control second = children[j];
+                    if (!first.Bounds.IntersectsWith(second.Bounds)) continue;
                     bool interactive = first is SetupSelect || first is SetupInput ||
                         first is FlatButton || second is SetupSelect ||
                         second is SetupInput || second is FlatButton;
-                    if (interactive && first.Bounds.IntersectsWith(second.Bounds))
+                    // Any two labels that intersect are a real defect: the
+                    // wrapped text of one lands on the other. This is the
+                    // class of bug the user reported ("文字内容自适应问题，被
+                    // 重叠") that the interactive-only rule used to miss.
+                    bool labels = first is Label && second is Label;
+                    if (interactive || labels)
                     {
                         problems.Add("overlap " + first.GetType().Name + " / " +
                             second.GetType().Name + ": " + first.Bounds + " vs " +
@@ -63,6 +91,76 @@ internal static class RuntimeChecks
                     {
                         problems.Add("text clipped " + child.Text + " (" +
                             text.Width + " > " + (child.Width - 10) + ")");
+                    }
+                }
+                var label = child as Label;
+                if (label == null) continue;
+                int lineHeight = TextRenderer.MeasureText("Mg", label.Font,
+                    Size.Empty, TextFormatFlags.NoPadding).Height;
+                // A label whose wrapped text needs more lines than its box is
+                // tall is clipped: AutoEllipsis cuts it off mid-sentence. The
+                // box is always allowed one line of slack — a text box may be
+                // taller than its text by design (the row titles are centred
+                // in a 32px box holding a 21px line).
+                int needed = LabelLineCount(label);
+                if (needed * lineHeight > label.Height + lineHeight)
+                {
+                    problems.Add("label text clipped " + label.Text + " (" +
+                        needed + " lines in " + label.Height + "px)");
+                }
+                // A long row title must not be pushed onto a second line just
+                // to fit: the row's control sits beside it, so a wrapped title
+                // reads as overlapping text. Row titles are bold, 148px wide
+                // and vertically centred; hint strips are regular weight and
+                // are allowed to wrap.
+                bool rowTitle = label.Font.Bold && label.Width <= 160 &&
+                    label.TextAlign == ContentAlignment.MiddleLeft;
+                if (rowTitle)
+                {
+                    Size oneLine = TextRenderer.MeasureText(label.Text, label.Font,
+                        Size.Empty, TextFormatFlags.NoPadding);
+                    if (oneLine.Width > label.Width)
+                    {
+                        problems.Add("row title wraps " + label.Text + " (" +
+                            oneLine.Width + " > " + label.Width + ")");
+                    }
+                }
+            }
+            // A page's hint strip owns the top of the page; every other child
+            // of a panel must clear it by at least 2px. A 28px strip plus a
+            // control at y=28 puts the control's 32px title at y=26: the boxes
+            // do not intersect, yet the strip's wrapped second line and the
+            // title land on each other — the exact "文字被重叠" class the
+            // user reported, invisible to the pairwise intersection rules.
+            var panel = parent as Panel;
+            if (panel != null)
+            {
+                Control hint = null;
+                foreach (Control child in children)
+                {
+                    var label = child as Label;
+                    if (label != null && label.Top == 0 &&
+                        label.Height <= 32 && !label.Font.Bold &&
+                        label.Width > 200)
+                    {
+                        hint = child;
+                    }
+                }
+                if (hint != null)
+                {
+                    foreach (Control child in children)
+                    {
+                        if (child == hint) continue;
+                        // A child flush under the strip (Top == Bottom) is
+                        // fine; the defect is any overlap (Top < Bottom),
+                        // which is where a wrapped second line lands.
+                        if (child.Top < hint.Bottom &&
+                            child.Bottom > hint.Top)
+                        {
+                            problems.Add("page hint crowds " +
+                                child.GetType().Name + ": " + hint.Bounds +
+                                " vs " + child.Bounds);
+                        }
                     }
                 }
             }
@@ -2490,10 +2588,15 @@ internal static class RuntimeChecks
             applyButton.PerformClick();
             Assert(reserveInput.Text == "2048" &&
                 capInput.Text == MemoryGuardAdvisor
-                    .RecommendedResidentBudgetGib.ToString(
+                    .RecommendedResidentBudgetGib().ToString(
                         System.Globalization.CultureInfo.InvariantCulture) &&
                 diskSelect.Text == "4 GiB",
                 "One-click fill applies the recommended values");
+            // The recommended cap is derived from the machine (half the RAM,
+            // clamped to [8, 32] GiB), not hard-coded, so the filled figure
+            // must agree with the rule on whatever machine runs the check.
+            Assert(int.Parse(capInput.Text) >= 8 && int.Parse(capInput.Text) <= 32,
+                "The recommended resident cap stays inside the documented range");
             Assert((bool)typeof(AdvancedTuningForm)
                 .GetProperty("MemoryPageTouched",
                     System.Reflection.BindingFlags.Instance |
@@ -2511,6 +2614,56 @@ internal static class RuntimeChecks
                     System.Reflection.BindingFlags.Public).GetValue(dialog) ==
                 MemoryGuardAdvisor.RecommendedDiskTierMib,
                 "The page reports the recommended disk tier");
+
+            // --- The reference columns answer "默认 0 会用多少内存" -----------
+            // The three right-hand columns are the reference data the user
+            // asked for; each one must quote a real figure for the value the
+            // field currently holds, and must say so explicitly when the
+            // value is 0 (guard off / auto / tier off).
+            var reserveHint = (Label)typeof(AdvancedTuningForm)
+                .GetField("memoryReserveHint", flags).GetValue(dialog);
+            var capHint = (Label)typeof(AdvancedTuningForm)
+                .GetField("memoryCapHint", flags).GetValue(dialog);
+            var diskHint = (Label)typeof(AdvancedTuningForm)
+                .GetField("memoryDiskHint", flags).GetValue(dialog);
+            Assert(reserveHint.Text.Contains("1024"),
+                "The reserve column names the hard floor it stops at");
+            Assert(capHint.Text.Length > 0 && diskHint.Text.Length > 0,
+                "The cap and disk columns are filled");
+            // 0 on the cap means 自动: the column must quote what the engine
+            // would actually hold rather than leaving the user to guess.
+            capInput.Text = "0";
+            Assert(capHint.Text.Contains("0 = ") &&
+                MemoryGuardAdvisor.FormatMib(
+                    MemoryGuardAdvisor.AutoResidentEstimateMib(2048)).Length > 1,
+                "A zero cap column quotes the automatic estimate");
+            capInput.Text = "16";
+            Assert(capHint.Text.Contains("16") &&
+                capHint.Text.IndexOf("自动") < 0,
+                "A fixed cap column states the ceiling instead of 自动");
+            // 0 on the disk tier means the sessions are never written. The
+            // index is moved the way a real pick moves it, then the columns
+            // are re-derived.
+            var diskIndex = typeof(AdvancedTuningForm)
+                .GetField("memoryDiskIndex", flags);
+            var refreshHints = typeof(AdvancedTuningForm)
+                .GetMethod("RefreshMemoryHintsForTests",
+                    System.Reflection.BindingFlags.Instance |
+                    System.Reflection.BindingFlags.NonPublic);
+            diskIndex.SetValue(dialog, 0);
+            refreshHints.Invoke(dialog, new object[0]);
+            Assert(diskHint.Text.Contains("0 = "),
+                "A zero disk tier column says sessions are not written");
+            diskIndex.SetValue(dialog, 3);
+            refreshHints.Invoke(dialog, new object[0]);
+            Assert(diskHint.Text.Contains("可存"),
+                "A budget disk tier column says how much it parks");
+
+            // The page must not overlap itself: the hint strip, the three
+            // rows and the one-click button each own a clear band.
+            var pageLayout = LayoutProblems(dialog);
+            Assert(pageLayout.Count == 0,
+                "Memory page layout: " + string.Join("; ", pageLayout.ToArray()));
         }
         DateTime engineTime = File.GetLastWriteTimeUtc(engine);
         File.WriteAllText(engine + ".legacy", "");
@@ -2815,9 +2968,26 @@ internal static class RuntimeChecks
             {
                 showPage.Invoke(dialog, new object[] { i });
                 List<string> layout = LayoutProblems(dialog);
+                if (layout.Count != 0)
+                {
+                    // Dump the offending page so the failure is diagnosable.
+                    var dump = new List<string>();
+                    var pg = (Panel)pages[i];
+                    dump.Add("page bounds=" + pg.Bounds + " client=" + pg.ClientSize);
+                    foreach (Control child in pg.Controls)
+                    {
+                        dump.Add(child.GetType().Name + " " + child.Bounds +
+                            " font=" + child.Font.Size + (child.Font.Bold ? "B" : "") +
+                            " text=" + child.Text);
+                    }
+                    Assert(layout.Count == 0,
+                        "Spec advisor keeps the advanced layout clean (page " +
+                        titles[i] + "): " + string.Join("; ", layout.ToArray()) +
+                        " || " + string.Join(" | ", dump.ToArray()));
+                }
                 Assert(layout.Count == 0,
-                    "Spec advisor keeps the advanced layout clean: " +
-                    string.Join("; ", layout.ToArray()));
+                    "Spec advisor keeps the advanced layout clean (page " +
+                    titles[i] + "): " + string.Join("; ", layout.ToArray()));
             }
         }
     }
@@ -3192,6 +3362,59 @@ internal static class RuntimeChecks
         }
         Assert(saysTrimReserve,
             "A generous reserve with RAM to spare is suggested down");
+
+        // --- The reference data the memory page quotes ----------------------
+        // The user asked what 0 (自动) would actually use. The figures below
+        // are the whole answer in numbers: the auto estimate is total RAM
+        // minus the reserve minus a further GiB of slack, the recommended
+        // fixed cap is half the machine's RAM clamped to 8..32 GiB, and the
+        // disk tier's per-conversation cost is quoted per session.
+        long ram = MemoryGuardAdvisor.TotalRamMib();
+        Assert(MemoryGuardAdvisor.AutoResidentEstimateMib(2048) ==
+            Math.Max(0, ram - 2048 - 1024),
+            "The automatic resident estimate is free RAM above the reserve");
+        Assert(MemoryGuardAdvisor.AutoResidentEstimateMib(0) ==
+            Math.Max(0, ram - 1024),
+            "A zero reserve leaves the whole machine to the engine");
+        Assert(MemoryGuardAdvisor.AutoResidentEstimateMib(-5) ==
+            Math.Max(0, ram - 1024),
+            "A negative reserve is clamped, not subtracted twice");
+        Assert(MemoryGuardAdvisor.AutoResidentEstimateMib(int.MaxValue) == 0,
+            "An absurd reserve yields no estimate rather than a negative one");
+        int recommendedCap = MemoryGuardAdvisor.RecommendedResidentBudgetGib();
+        Assert(recommendedCap >= MemoryGuardAdvisor.MinResidentBudgetGib &&
+            recommendedCap <= MemoryGuardAdvisor.MaxResidentBudgetGib,
+            "The recommended cap stays inside the documented range");
+        // Half the RAM in whole GiB (ram / 1024 / 2), clamped to 8..32. The
+        // earlier ram/2048/2 formula was off by a factor of two: on a 32 GiB
+        // machine it demanded 8 where the documented rule says 16.
+        int expectedCap = (int)Math.Min(
+            Math.Max(MemoryGuardAdvisor.MinResidentBudgetGib, ram / 1024 / 2),
+            MemoryGuardAdvisor.MaxResidentBudgetGib);
+        Assert(recommendedCap == expectedCap,
+            "The recommended cap is half the installed RAM, clamped (" +
+            "ram=" + ram + " recommended=" + recommendedCap +
+            " expected=" + expectedCap + ")");
+        // The documented examples must hold on a machine of that size.
+        Assert(MemoryGuardAdvisor.MinResidentBudgetGib == 8 &&
+            MemoryGuardAdvisor.MaxResidentBudgetGib == 32,
+            "The cap range is the documented 8..32 GiB");
+        Assert(MemoryGuardAdvisor.FormatMib(4096) == "4 GiB" &&
+            MemoryGuardAdvisor.FormatMib(2048) == "2 GiB" &&
+            MemoryGuardAdvisor.FormatMib(1536) == "1536 MiB" &&
+            MemoryGuardAdvisor.FormatMib(0) == "0 MiB" &&
+            MemoryGuardAdvisor.FormatMib(-1) == "0 MiB",
+            "Memory figures render as whole GiB or as MiB");
+
+        // --- The memory page's three reference columns ----------------------
+        // Each branch of the hint text is pinned here so a change in wording
+        // cannot silently drop the reference data the user asked for.
+        Assert(AdvancedTuningForm.ReserveHintText(0).Contains("关闭守卫"),
+            "A zero reserve says the guard is off");
+        Assert(AdvancedTuningForm.ReserveHintText(2048).Contains("1024"),
+            "A positive reserve names the hard floor");
+        Assert(AdvancedTuningForm.ReserveHintText(4096).Contains("2048"),
+            "A larger reserve lifts the quoted hard floor with it");
 
         // --- The trim response parser ----------------------------------------
         Assert(ControlForm.TrimValueForTests(

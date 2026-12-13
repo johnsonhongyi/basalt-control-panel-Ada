@@ -85,25 +85,35 @@ namespace BasaltLauncher
             tip = new ToolTip();
             tip.SetToolTip(closeButton, "关闭进度窗口，安装会继续在后台进行");
 
-            headerLabel = MakeLabel(this, "", 12, 24, 460, 32, 8.8F, true,
+            // The header owns y=28..58. The status row above ends at y=25,
+            // so a header starting at 24 overlapped it by 2px and the
+            // wrapped header text landed on the title. 30px is two lines at
+            // 8.8F with a 2px breathing gap; the bar below starts at 60.
+            headerLabel = MakeLabel(this, "", 12, 28, 460, 30, 8.8F, true,
                 Color.FromArgb(242, 246, 250));
             headerLabel.AutoEllipsis = false;
             headerLabel.TextAlign = ContentAlignment.MiddleLeft;
 
             bar = new SetupProgressBar();
-            bar.Location = new Point(12, 60);
+            bar.Location = new Point(12, 62);
             bar.Size = new Size(496, 6);
             Controls.Add(bar);
 
+            // Each body label is 30px: at 30/24/18 the wrapped text of one
+            // label reached into the next label's box (detail 72..102 vs
+            // hint 104, hint 104..128 vs previous 132 left no clearance at
+            // all once a line wrapped). 30px with 2px gaps keeps every band
+            // disjoint and still fits between y=72 and the action row at 164
+            // (72..102..134..164).
             detailLabel = MakeLabel(this, "", 12, 72, 496, 30, 7.2F, false,
                 Color.FromArgb(190, 201, 213));
             detailLabel.AutoEllipsis = false;
 
-            hintLabel = MakeLabel(this, "", 12, 104, 496, 24, 7.2F, false,
+            hintLabel = MakeLabel(this, "", 12, 104, 496, 30, 7.2F, false,
                 Color.FromArgb(224, 180, 114));
             hintLabel.AutoEllipsis = false;
 
-            previousLabel = MakeLabel(this, "", 12, 132, 496, 18, 7.0F, false,
+            previousLabel = MakeLabel(this, "", 12, 136, 496, 28, 7.0F, false,
                 Color.FromArgb(122, 137, 153));
             previousLabel.AutoEllipsis = false;
 

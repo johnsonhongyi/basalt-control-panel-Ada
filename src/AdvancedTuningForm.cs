@@ -18,6 +18,56 @@ namespace BasaltLauncher
         private static readonly int[] MtpWindowBase =
             { 0, 16384, 32768, 65536, 131072, 262144, 524288, 1048576 };
         private static readonly int[] AdaptSwapBase = { 0, 32, 64, 96, 128, 192 };
+
+        // ---- Window geometry ----------------------------------------------
+        // Every page, row and button is placed against these constants. They
+        // used to be literals spread over six build methods, which is how the
+        // advanced pages ended up overlapping: the window subtitle sat at
+        // y=90..106 while the page panels started at y=94, so every page was
+        // drawn over the subtitle text, and two pages put their own hint at
+        // y=0..2 directly on top of the first row. One source of truth for the
+        // vertical bands removes that class of bug.
+        private const int WindowWidth = 470;
+        private const int WindowHeight = 344;
+        private const int PageLeft = 18;
+        // y=92 is the first pixel below the two-row tab strip (its second row
+        // ends at 88), so the subtitle gets a clear 4px band of its own.
+        private const int SubtitleTop = 92;
+        private const int SubtitleHeight = 16;
+        private const int PageTop = 110;
+        private const int PageHeight = 186;
+        // The OK/Cancel row sits directly below the page panels.
+        private const int ButtonTop = PageTop + PageHeight + 8;   // 304
+
+        // ---- Shared row geometry (design pixels) ---------------------------
+        // One row = a title label, a 28px control and a right-hand reference
+        // column. TitleLeft/TitleWidth/ControlLeft/ControlWidth/DetailLeft/
+        // DetailWidth/RowLabelHeight/RowControlHeight are the single set of
+        // numbers both AddRow and the hand-built memory page use.
+        private const int TitleLeft = 0;
+        private const int TitleWidth = 148;
+        private const int ControlLeft = 150;
+        private const int ControlWidth = 154;
+        private const int DetailLeft = 312;
+        private const int DetailWidth = 122;
+        // 32, not 18: a Chinese title such as "内存预留 (MiB)" measures ~100px
+        // at 8.8F inside a 148px cell, but an 18px box forces WinForms to wrap
+        // it onto two lines and clip the second one. One full line needs ~21px
+        // at that size; 32px also centres the row's content on the control.
+        private const int RowLabelHeight = 32;
+        private const int RowControlHeight = 28;
+        // Vertical offset between a row's title label and its control: the
+        // title is centred on the control's mid-line, so the title starts
+        // (RowControlHeight - RowLabelHeight) / 2 above it.
+        private const int TitleInset = (RowControlHeight - RowLabelHeight) / 2;
+        // Every page opens with a hint strip of this height. The strip and the
+        // first row must NOT touch: at a 28px strip the first control sits at
+        // y=28, so a 32px title centred on it starts at 26 and overlaps the
+        // strip's last 2px — the wrapped hint text then lands on the title
+        // ("文字被重叠"). Two pixels of clearance per page.
+        private const int PageHintHeight = 28;
+        private const int PageFirstRowTop = PageHintHeight + 2;
+
         private static readonly int[] ResidentBudgetBase = { 0, 8, 16, 24, 32, 48, 64 };
         private static readonly int[] PleInflightBase = { 64, 128, 256, 512, 1024 };
         private static readonly int[] ConversationRamBase = { 0, 512, 1024, 2048, 4096 };
@@ -113,11 +163,24 @@ namespace BasaltLauncher
         private SetupInput memoryReserveInput;
         private SetupInput memoryCapInput;
         private SetupSelect memoryDiskSelect;
-        private int memoryDiskIndex;
+        // Internal, not readonly, so the test suite can drive the tier the
+        // way a real pick does (ShowChoice writes the same field) and check
+        // that the reference column follows it.
+        internal int memoryDiskIndex;
         private FlatButton memoryApplyButton;
         private bool memoryReserveTouched;
         private bool memoryCapTouched;
         private bool memoryDiskTouched;
+        // The three right-hand reference columns. The user asked for concrete
+        // figures next to each lever ("默认 0 会用多少内存给个参考数据"), so
+        // each row carries a live hint that is refreshed whenever the value
+        // it describes changes: the reserve row shows the derived hard floor,
+        // the cap row shows what 自动 (0) would actually hold, and the disk
+        // row shows how much of the tier one conversation of the given size
+        // would occupy. Refreshed from every TextChanged and every pick.
+        private Label memoryReserveHint;
+        private Label memoryCapHint;
+        private Label memoryDiskHint;
         // Values the page starts from (the live config), so a validation
         // message can quote the loaded figure and the disk index can be
         // seeded from the saved tier.
@@ -308,7 +371,7 @@ namespace BasaltLauncher
                 Math.Max(0, Math.Min(1048576, conversationCacheDiskMib)));
 
             Text = UiLanguage.T("性能调优 · 高级", "Performance · advanced");
-            ClientSize = new Size(470, 318);
+            ClientSize = new Size(WindowWidth, WindowHeight);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -329,15 +392,17 @@ namespace BasaltLauncher
 
             AddLabel(this, UiLanguage.T("性能调优 · 高级", "Performance · advanced"),
                 18, 8, 360, 26, 14.5F, Color.FromArgb(246, 248, 251), true);
-            // The title sits at y=8..34; the subtitle now lives BELOW the
-            // tab strip (y=90..106) because the category tabs occupy
-            // y=34..60 (two rows when there are many pages) and the page
-            // strip starts at y=94 — there is no gap left for a subtitle
-            // between them. Shortened so AutoEllipsis never fires.
+            // The title occupies y=8..34; the two tab rows occupy y=34..88;
+            // the subtitle now gets its own clear band at y=92..108 and the
+            // page panels start at y=110 (see the geometry constants). It used
+            // to be drawn at y=90..106 on top of the page panels, which is
+            // why every page looked "遮挡" — the hint text was underneath the
+            // page's own first row.
             AddLabel(this,
                 UiLanguage.T("按分类调整；仅显示当前模型支持的项。",
                     "By category; only flags this model supports."),
-                20, 90, 430, 16, 6.8F, Color.FromArgb(126, 139, 153), false);
+                18, SubtitleTop, 434, SubtitleHeight, 6.8F,
+                Color.FromArgb(126, 139, 153), false);
 
             // Guided presets live on the first tab so the "advanced" page also
             // exposes the adaptive 1/2/3 goals and CPU power tier, not just raw
@@ -387,11 +452,11 @@ namespace BasaltLauncher
             BuildTabs();
 
             var cancel = MakeButton(UiLanguage.T("取消", "Cancel"),
-                286, 272, 76, 30, false);
+                286, ButtonTop, 76, 30, false);
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
             Controls.Add(cancel);
             var save = MakeButton(UiLanguage.T("确定", "OK"),
-                382, 272, 70, 30, true);
+                382, ButtonTop, 70, 30, true);
             save.Click += delegate
             {
                 if (!ReadNumber(poolWorkersInput, 1, Math.Max(Environment.ProcessorCount, poolWorkers), true, ref PoolWorkersValue) ||
@@ -495,61 +560,95 @@ namespace BasaltLauncher
         // find by hand; now every lever the advice names has a control here
         // with a default, plus a one-click fill that applies the whole set.
         //
-        // Layout: the page panel is 434x150 and the form's OK/Cancel row sits
-        // at y=272, so everything must fit inside 150px. Three 36px rows
-        // (RowTop-style pitch) plus a 24px hint line and a 26px button do
-        // that. The resident-cap row is disabled (not hidden) for models
-        // without the residency family, so the layout stays stable.
+        // The second ask was meaning, not just a default: "常驻上限 16 GiB
+        // 与 会话磁盘层 4 GiB 是什么意思？这样直接限制了模型内存上限？还是
+        // 0 自动比较好？需要给出默认 0 会用多少内存的参考数据". Each row
+        // therefore carries a live reference column on the right that quotes
+        // the figure the value actually produces, refreshed from every edit:
+        //   - the reserve row names the hard floor the guard stops at,
+        //   - the cap row names what 自动 (0) would really hold (the engine's
+        //     own rule: free RAM above the safety floor),
+        //   - the disk row names how many conversations of a typical size the
+        //     chosen budget parks, so the user can tell whether 0 or a budget
+        //     fits their workload before touching it.
+        //
+        // Layout: the page panel is 434x186 and the form's OK/Cancel row sits
+        // at y=304, so everything must fit inside 186px. A 28px hint strip,
+        // three 36px rows (the same pitch AddRow uses for four or more rows)
+        // and a 24px button do that. The resident-cap row is disabled (not
+        // hidden) for models without the residency family, so the layout
+        // stays stable.
         private void BuildMemoryPage(Panel page)
         {
             memoryPageLabel = AddLabel(page,
                 UiLanguage.T("内存吃紧时的全部杠杆集中于此；保存后下次启动生效。",
                     "Every lever for a RAM squeeze in one place; applied on the next start."),
-                0, 0, 434, 18, 7.2F, Color.FromArgb(126, 139, 153), false);
+                0, 0, 434, PageHintHeight, 7.2F, Color.FromArgb(126, 139, 153), false);
 
+            // Each row reuses the shared row geometry so the title column,
+            // the control column and the reference column line up with every
+            // other page. The reference column is 32px tall and left-aligned:
+            // the figures it quotes ("0 = 自动，约 13 GiB") are the answer to
+            // the user's second question and must not be clipped.
+            //
+            // Rows start at PageFirstRowTop, not flush under the strip: a
+            // control at y=26 drags its title up to 24 and overlaps the
+            // strip's wrapped text — the "文字被重叠" the user reported.
+            // 36px pitch (30..102..138) still leaves the one-click button at
+            // y=150 clear of the last row's title (136..168 vs 150..174).
+            const int rowPitch = 36;
             AddLabel(page, UiLanguage.T("内存预留 (MiB)", "RAM reserve (MiB)"),
-                0, 26, 148, 18, 8.8F, Color.FromArgb(226, 233, 241), true);
+                TitleLeft, PageFirstRowTop + TitleInset, TitleWidth, RowLabelHeight, 8.8F,
+                Color.FromArgb(226, 233, 241), true);
             memoryReserveInput = new SetupInput
             {
-                Location = new Point(150, 24),
-                Size = new Size(154, 28),
+                Location = new Point(ControlLeft, PageFirstRowTop),
+                Size = new Size(ControlWidth, RowControlHeight),
                 Text = initialReserveMib.ToString(CultureInfo.InvariantCulture),
                 AccessibleName = UiLanguage.T("内存预留", "RAM reserve")
             };
-            memoryReserveInput.TextChanged += delegate { memoryReserveTouched = true; };
+            memoryReserveInput.TextChanged += delegate
+            {
+                memoryReserveTouched = true;
+                RefreshMemoryHints();
+            };
             page.Controls.Add(memoryReserveInput);
-            AddLabel(page,
-                UiLanguage.T("软底线，可临时借用", "Soft floor, borrowable"),
-                312, 24, 122, 28, 6.7F, Color.FromArgb(106, 119, 133), false);
+            memoryReserveHint = AddLabel(page, ReserveHintText(initialReserveMib),
+                DetailLeft, PageFirstRowTop, DetailWidth, RowLabelHeight, 6.7F,
+                Color.FromArgb(106, 119, 133), false);
+            memoryReserveHint.TextAlign = ContentAlignment.TopLeft;
 
             AddLabel(page, UiLanguage.T("常驻上限 (GiB)", "Resident cap (GiB)"),
-                0, 62, 148, 18, 8.8F, Color.FromArgb(226, 233, 241), true);
+                TitleLeft, PageFirstRowTop + rowPitch + TitleInset, TitleWidth,
+                RowLabelHeight, 8.8F, Color.FromArgb(226, 233, 241), true);
             memoryCapInput = new SetupInput
             {
-                Location = new Point(150, 60),
-                Size = new Size(154, 28),
+                Location = new Point(ControlLeft, PageFirstRowTop + rowPitch),
+                Size = new Size(ControlWidth, RowControlHeight),
                 Text = initialCapGib.ToString(CultureInfo.InvariantCulture),
                 AccessibleName = UiLanguage.T("常驻上限", "Resident cap")
             };
-            memoryCapInput.TextChanged += delegate { memoryCapTouched = true; };
+            memoryCapInput.TextChanged += delegate
+            {
+                memoryCapTouched = true;
+                RefreshMemoryHints();
+            };
             // The cap only exists for models that carry the resident/mmap
             // family; a dense model shows the row disabled with the reason.
             memoryCapInput.Enabled = supportsExpertCache;
             page.Controls.Add(memoryCapInput);
-            AddLabel(page, supportsExpertCache
-                    ? UiLanguage.T("0 = 自动；推荐 " +
-                        MemoryGuardAdvisor.RecommendedResidentBudgetGib,
-                        "0 = auto; recommended " +
-                        MemoryGuardAdvisor.RecommendedResidentBudgetGib)
-                    : UiLanguage.T("该模型不支持常驻", "Not supported by this model"),
-                312, 60, 122, 28, 6.7F, Color.FromArgb(106, 119, 133), false);
+            memoryCapHint = AddLabel(page, CapHintText(),
+                DetailLeft, PageFirstRowTop + rowPitch, DetailWidth, RowLabelHeight,
+                6.7F, Color.FromArgb(106, 119, 133), false);
+            memoryCapHint.TextAlign = ContentAlignment.TopLeft;
 
             AddLabel(page, UiLanguage.T("会话磁盘层", "Conversation disk tier"),
-                0, 98, 148, 18, 8.8F, Color.FromArgb(226, 233, 241), true);
+                TitleLeft, PageFirstRowTop + 2 * rowPitch + TitleInset, TitleWidth,
+                RowLabelHeight, 8.8F, Color.FromArgb(226, 233, 241), true);
             memoryDiskSelect = new SetupSelect
             {
-                Location = new Point(150, 96),
-                Size = new Size(154, 28),
+                Location = new Point(ControlLeft, PageFirstRowTop + 2 * rowPitch),
+                Size = new Size(ControlWidth, RowControlHeight),
                 Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular,
                     GraphicsUnit.Point),
                 Text = ConversationDiskLabels(memoryDiskValues)[memoryDiskIndex],
@@ -569,20 +668,20 @@ namespace BasaltLauncher
                         memoryDiskTouched = true;
                         memoryDiskSelect.Text =
                             ConversationDiskLabels(memoryDiskValues)[index];
+                        RefreshMemoryHints();
                     }, null);
             };
             page.Controls.Add(memoryDiskSelect);
-            AddLabel(page, UiLanguage.T("推荐 " +
-                    MemoryGuardAdvisor.RecommendedDiskTierMib + "+ MiB",
-                    "Recommended " +
-                    MemoryGuardAdvisor.RecommendedDiskTierMib + "+ MiB"),
-                312, 96, 122, 28, 6.7F, Color.FromArgb(106, 119, 133), false);
+            memoryDiskHint = AddLabel(page, DiskHintText(),
+                DetailLeft, PageFirstRowTop + 2 * rowPitch, DetailWidth,
+                RowLabelHeight, 6.7F, Color.FromArgb(106, 119, 133), false);
+            memoryDiskHint.TextAlign = ContentAlignment.TopLeft;
 
-            // The one-click button sits on the same baseline as the last row,
-            // right-aligned, leaving the page inside the 150px box.
+            // The one-click button sits below the last row, right-aligned,
+            // leaving the page inside the 186px box.
             memoryApplyButton = MakeButton(
                 UiLanguage.T("一键优化（推荐值）", "Optimise (recommended)"),
-                266, 126, 168, 24, true);
+                266, 150, 168, 24, true);
             memoryApplyButton.ShowFocusCue = false;
             memoryApplyButton.Font = new Font("Microsoft YaHei UI", 7.6F,
                 FontStyle.Bold, GraphicsUnit.Point);
@@ -590,21 +689,147 @@ namespace BasaltLauncher
             page.Controls.Add(memoryApplyButton);
         }
 
+        // ---- Memory-page reference columns ----------------------------------
+        // Pure functions of the current field values so the test suite can pin
+        // every branch without opening a dialog. They answer the user's second
+        // question with numbers instead of adjectives.
+
+        /// <summary>
+        /// The reserve row's reference: what the guard actually does at the
+        /// typed figure. A positive reserve is a soft floor the engine borrows
+        /// from; below its half (never under 1 GiB) a running request stops.
+        /// 0 turns the guard off entirely, which is a real decision the user
+        /// should see spelled out rather than discover.
+        /// </summary>
+        internal static string ReserveHintText(int reserveMib)
+        {
+            if (reserveMib <= 0)
+            {
+                return UiLanguage.T("0 = 关闭守卫，不再自动停请求",
+                    "0 = guard off; requests never stop on RAM");
+            }
+            return UiLanguage.T("低于 " + MemoryGuardAdvisor.CriticalFloor(reserveMib) +
+                " MiB 才停请求", "Stops only below " +
+                MemoryGuardAdvisor.CriticalFloor(reserveMib) + " MiB");
+        }
+
+        /// <summary>
+        /// The resident-cap row's reference. This is the answer to "16 GiB 是不是
+        /// 直接限制了上限？0 自动会更好吗？". The cap is a CEILING on how much
+        /// expert weight may sit in RAM, not a reservation: the engine fills up
+        /// to it and no further. 0 leaves the engine to size the tier itself
+        /// ("free RAM above the safety floor"), and the engine prints the
+        /// resulting figure at start ("[server] auto ram-experts=N"). The hint
+        /// quotes that estimate so the user can compare before choosing.
+        /// </summary>
+        internal string CapHintText()
+        {
+            if (!supportsExpertCache)
+            {
+                return UiLanguage.T("该模型不支持常驻", "Not supported by this model");
+            }
+            int cap;
+            if (!int.TryParse(memoryCapInput != null ? memoryCapInput.Text : null,
+                    NumberStyles.Integer, CultureInfo.InvariantCulture, out cap) ||
+                cap < 0)
+            {
+                cap = initialCapGib;
+            }
+            if (cap <= 0)
+            {
+                long estimate = MemoryGuardAdvisor.AutoResidentEstimateMib(
+                    initialReserveMib);
+                return estimate <= 0
+                    ? UiLanguage.T("0 = 自动，按可用内存决定",
+                        "0 = auto; sized from free RAM")
+                    : UiLanguage.T("0 = 自动，约 " +
+                        MemoryGuardAdvisor.FormatMib(estimate),
+                        "0 = auto, about " +
+                        MemoryGuardAdvisor.FormatMib(estimate));
+            }
+            return UiLanguage.T("上限 " + cap + " GiB，不会超出",
+                "Ceiling " + cap + " GiB; never exceeded");
+        }
+
+        /// <summary>
+        /// The disk-tier row's reference. A budget is how much SSD space parked
+        /// conversations may occupy; 0 keeps none and parked sessions are
+        /// re-read instead of restored. Quoting the number of conversations a
+        /// typical parked session occupies turns the abstract budget into a
+        /// choice the user can reason about.
+        /// </summary>
+        internal string DiskHintText()
+        {
+            int mib = memoryDiskValues != null && memoryDiskValues.Length > 0
+                ? memoryDiskValues[Math.Max(0, Math.Min(
+                    memoryDiskValues.Length - 1, memoryDiskIndex))]
+                : ConversationCacheDiskMibValue;
+            if (mib <= 0)
+            {
+                return UiLanguage.T("0 = 关闭，会话不写盘",
+                    "0 = off; parked sessions are not written");
+            }
+            return UiLanguage.T("可存 " + Math.Max(1, mib / MemoryDiskEstimateMib) +
+                " 个会话（约 " + MemoryDiskEstimateMib + " MiB/个）",
+                "Parks " + Math.Max(1, mib / MemoryDiskEstimateMib) + " sessions ("
+                + MemoryDiskEstimateMib + " MiB each)");
+        }
+
+        // A typical parked conversation for the estimate above: the Qwen4
+        // int8-KV figure the engine's own documentation quotes (about 350K
+        // tokens for 4096 MiB), i.e. roughly 850 MiB per conversation. It is
+        // an order-of-magnitude reference, not a guarantee — the engine skips
+        // conversations below its own token floor and never stores one larger
+        // than the whole budget.
+        private const int MemoryDiskEstimateMib = 850;
+
+        // Rewrites the three reference columns from the fields' current text.
+        // Safe to call at any time (the labels may not exist yet while the
+        // page is still being built).
+        private void RefreshMemoryHints()
+        {
+            if (memoryReserveHint != null && !memoryReserveHint.IsDisposed)
+            {
+                int reserve;
+                if (!int.TryParse(memoryReserveInput != null
+                        ? memoryReserveInput.Text : null,
+                        NumberStyles.Integer, CultureInfo.InvariantCulture,
+                        out reserve))
+                {
+                    // Mid-typing or blank: quote the last valid figure rather
+                    // than flipping the reference to "guard off".
+                    reserve = initialReserveMib;
+                }
+                memoryReserveHint.Text = ReserveHintText(reserve);
+            }
+            if (memoryCapHint != null && !memoryCapHint.IsDisposed)
+            {
+                memoryCapHint.Text = CapHintText();
+            }
+            if (memoryDiskHint != null && !memoryDiskHint.IsDisposed)
+            {
+                memoryDiskHint.Text = DiskHintText();
+            }
+        }
+
         /// <summary>
         /// Fills every lever the memory guard advises with its recommended
-        /// value: the disk tier at 4096 MiB, the resident cap at 16 GiB and
-        /// the reserve at the engine default 2048 MiB. The user can still
-        /// edit any field afterwards; the values are only a starting point.
+        /// value: the disk tier at 4096 MiB, the resident cap at the figure
+        /// derived from this machine's RAM and the reserve at the engine
+        /// default 2048 MiB. The user can still edit any field afterwards;
+        /// the values are only a starting point. The summary line quotes the
+        /// same figures so the confirmation matches what was filled.
         /// </summary>
         private void ApplyMemoryRecommendations()
         {
             memoryReserveInput.Text = MemoryGuardAdvisor.DefaultRamReserveMib
                 .ToString(CultureInfo.InvariantCulture);
             memoryReserveTouched = true;
+            int recommendedCap = MemoryGuardAdvisor.RecommendedResidentBudgetGib();
             if (memoryCapInput != null && memoryCapInput.Enabled)
             {
-                memoryCapInput.Text = MemoryGuardAdvisor
-                    .RecommendedResidentBudgetGib.ToString(CultureInfo.InvariantCulture);
+                memoryCapInput.Text = recommendedCap
+                    .ToString(CultureInfo.InvariantCulture);
                 memoryCapTouched = true;
             }
             if (memoryDiskSelect != null && memoryDiskSelect.Enabled)
@@ -618,18 +843,33 @@ namespace BasaltLauncher
             if (memoryPageLabel != null)
             {
                 memoryPageLabel.Text = UiLanguage.T(
-                    "已填入推荐值：磁盘层 4096 MiB、常驻上限 16 GiB、预留 2048 MiB。仍可手动修改。",
-                    "Recommended values filled: disk tier 4096 MiB, resident cap 16 GiB, "
-                    + "reserve 2048 MiB. Edit any field to refine.");
+                    "已填入推荐值：磁盘层 4096 MiB、常驻上限 " + recommendedCap +
+                    " GiB、预留 2048 MiB。仍可手动修改。",
+                    "Recommended values filled: disk tier 4096 MiB, resident cap " +
+                    recommendedCap + " GiB, reserve 2048 MiB. Edit any field to refine.");
                 memoryPageLabel.ForeColor = Color.FromArgb(78, 211, 154);
             }
+            RefreshMemoryHints();
         }
 
+        // Test seam: re-derives the three reference columns from the fields'
+        // current text. The real refresh is driven by TextChanged and by the
+        // dropdown pick callback; the suite drives the same fields directly,
+        // so it calls this instead of synthesising UI events.
+        internal void RefreshMemoryHintsForTests()
+        {
+            RefreshMemoryHints();
+        }
+
+        // The single place a page panel is created. Its top/left/size come
+        // from the geometry constants so no build method can drift away from
+        // the window's bands. PageHeight (186) is chosen so the tallest page
+        // — 6 rows at 36px pitch plus a 28px hint strip — still fits.
         private void AddPage(string title, Action<Panel> build)
         {
             var page = new Panel();
-            page.Location = new Point(18, 94);
-            page.Size = new Size(434, 150);
+            page.Location = new Point(PageLeft, PageTop);
+            page.Size = new Size(434, PageHeight);
             page.BackColor = Color.FromArgb(12, 16, 22);
             page.Visible = false;
             Controls.Add(page);
@@ -646,7 +886,10 @@ namespace BasaltLauncher
             }
             if (pages.Count == 1)
             {
-                pages[0].Bounds = new Rectangle(18, 70, 434, 174);
+                // One category needs no tab strip: the single panel keeps the
+                // shared geometry and simply starts under the subtitle.
+                pages[0].Bounds = new Rectangle(PageLeft, SubtitleTop + SubtitleHeight,
+                    434, WindowHeight - (SubtitleTop + SubtitleHeight) - 42);
                 pages[0].Visible = true;
                 return;
             }
@@ -656,7 +899,8 @@ namespace BasaltLauncher
             // text against a 46px cell and every CJK label clipped; 5 or 6
             // categories cannot fit in one row at all. Two rows of at most
             // three keep every label inside its cell (3 per row -> 137px
-            // cells, ~51px of text) and stay above the page strip at y=94.
+            // cells, ~51px of text) and end at y=88, leaving the subtitle
+            // band (92..108) and the page panels (110+) clear.
             const int firstRowTop = 34;
             const int secondRowTop = 62;
             int perRow = pages.Count <= 3 ? pages.Count : (pages.Count + 1) / 2;
@@ -714,6 +958,16 @@ namespace BasaltLauncher
             }
         }
 
+        // Layout: a 28px hint strip plus two rows at 48px pitch (the pitch
+        // RowTop uses for two or three rows). The hint used to be drawn at
+        // y=2..20 with the first row starting at y=27, so a long Chinese
+        // sentence wrapped onto a second line and the wrapped text landed on
+        // the "优化目标" label — that is the "文字被遮挡" the user reported on
+        // this page. 28px of hint and a 21px gap below it fixes that.
+        //
+        // The plan NAME is shown in the hint, not appended to the dropdown's
+        // detail column: the 122px reference cell already carries the static
+        // text and a plan name would push it out of the box.
         private void BuildGuidedPage(Panel page)
         {
             string[] goals = EngineTuningForm.PresetLabels();
@@ -721,21 +975,24 @@ namespace BasaltLauncher
 
             // Power: align with the machine's CURRENT Windows power plan, so
             // the dropdown reflects reality instead of a stale default. An
-            // unknown plan falls back to the parent's value. The plan NAME is
-            // surfaced in the wide subtitle, not the narrow dropdown, so the
-            // dropdown text stays within its width budget.
+            // unknown plan falls back to the parent's value.
             int power = PresetPower >= 0 ? PresetPower : 1;
             int activeTier = PowerPlan.ActiveTier();
             string powerPlanName = PowerPlan.ActiveName();
             if (activeTier >= 0) power = activeTier;
 
+            // The live plan name goes on the row's own reference column (its
+            // 32px box fits three lines at 6.7F), so the page hint stays a
+            // single sentence and never wraps onto the first row.
+            string powerDetail = string.IsNullOrEmpty(powerPlanName)
+                ? UiLanguage.T("联动电源模式", "Switches power plan")
+                : UiLanguage.T("联动电源模式", "Switches power plan") +
+                    " · " + UiLanguage.T("当前", "current") + " " + powerPlanName;
+
             AddLabel(page,
                 UiLanguage.T("选好目标与功耗后点“确定”，自动填入全部参数并切换上下文。",
-                    "Pick a goal and power tier, then OK to fill all parameters and switch context.")
-                + (string.IsNullOrEmpty(powerPlanName) ? "" :
-                    " · " + UiLanguage.T("当前电源模式", "current power plan") +
-                    " " + powerPlanName),
-                0, 2, 434, 18, 7.4F, Color.FromArgb(126, 139, 153), false);
+                    "Pick a goal and power tier, then OK to fill all parameters and switch context."),
+                0, 0, 434, 28, 7.4F, Color.FromArgb(126, 139, 153), false);
 
             // Goal: show the currently aligned goal, or an explicit "current
             // settings" placeholder when nothing is aligned. PresetGoal stays
@@ -752,11 +1009,7 @@ namespace BasaltLauncher
                 });
 
             AddRow(page, 1, 2, UiLanguage.T("CPU 功耗", "CPU power"),
-                string.IsNullOrEmpty(powerPlanName)
-                    ? UiLanguage.T("联动电源模式", "Switches power plan")
-                    : UiLanguage.T("联动电源模式", "Switches power plan") +
-                        " · " + UiLanguage.T("当前", "current") + " " + powerPlanName,
-                powers, power, null, delegate(int index)
+                powerDetail, powers, power, null, delegate(int index)
                 {
                     PresetPower = index;
                 });
@@ -767,14 +1020,28 @@ namespace BasaltLauncher
             // A live tip strip on top of the rows: it names the single
             // highest-value change for the CURRENT selection, so the page
             // answers "what should I tweak?" instead of listing switches.
-            Label tip = AddLabel(page, "", 0, 0, 434, 30, 7.2F,
+            // 28px is two lines at 7.2F; the tip is replaced wholesale on
+            // every selection change, so it never has to re-wrap.
+            Label tip = AddLabel(page, "", 0, 0, 434, PageHintHeight, 7.2F,
                 Color.FromArgb(214, 178, 120), false);
             int total = (supportsDrafterChoice ? 1 : 0) +
                 (supportsDraftExperts ? 1 : 0) +
                 (supportsMtpMaxT ? 1 : 0) +
                 (supportsMtpWindow ? 1 : 0);
             int step = total >= 4 ? 28 : total >= 3 ? 34 : total == 2 ? 44 : 48;
-            int firstRow = 34;
+            // The pitch must leave room for the 32px row label that is
+            // centred on each control: at a 28px pitch two consecutive labels
+            // overlap by 6px (26..58 vs 54..86), which is exactly the
+            // "文字被重叠" the user saw. 34px keeps a 4px gap at the tightest
+            // four-row case and still fits (30 + 3*34 + 28 = 160 < 186).
+            if (step < RowLabelHeight + 2) step = RowLabelHeight + 2;
+            // The first row clears the hint strip by 2px: a control flush at
+            // y=28 carries a title starting at 26, which overlapped the
+            // strip's last 2px and put the wrapped tip on the title. The
+            // remaining space is centred below the block so the rows never
+            // crowd the page edge (PageFirstRowTop + 3*34 + 28 = 160 < 186).
+            int firstRow = PageFirstRowTop +
+                Math.Max(0, (PageHeight - PageFirstRowTop - 2 - total * step) / 2);
             int row = 0;
             if (supportsDrafterChoice)
             {
@@ -997,19 +1264,26 @@ namespace BasaltLauncher
                     UiLanguage.T("低于此值不缓存；留空跟随引擎", "Below this, skip parking; blank = default"), ConversationMinFreeMibValue);
         }
 
+        // Shares the AddRow geometry: `top` is the control's line, the title
+        // is centred on it and the reference column lines up with it. The
+        // reference box is 32px so a Chinese sentence wraps to three lines
+        // instead of being cut off.
         private SetupInput AddNumber(Panel page, int index, int count, string title, string detail, int value)
         {
             int top = RowTop(index, count);
-            AddLabel(page, title, 0, top, 148, 18, 8.8F, Color.FromArgb(226, 233, 241), true);
+            AddLabel(page, title, TitleLeft, top + TitleInset, TitleWidth,
+                RowLabelHeight, 8.8F, Color.FromArgb(226, 233, 241), true);
             var input = new SetupInput
             {
-                Location = new Point(150, top - 2),
-                Size = new Size(154, 28),
+                Location = new Point(ControlLeft, top),
+                Size = new Size(ControlWidth, RowControlHeight),
                 Text = value < 0 ? "" : value.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 AccessibleName = title
             };
             page.Controls.Add(input);
-            AddLabel(page, detail, 312, top - 2, 122, 30, 6.8F, Color.FromArgb(126, 139, 153), false);
+            Label detailLabel = AddLabel(page, detail, DetailLeft, top, DetailWidth,
+                RowLabelHeight, 6.8F, Color.FromArgb(126, 139, 153), false);
+            detailLabel.TextAlign = ContentAlignment.TopLeft;
             return input;
         }
 
@@ -1035,10 +1309,18 @@ namespace BasaltLauncher
             return false;
         }
 
+        // The row pitch depends on how many rows share the page: four or more
+        // squeeze to 36px so six rows still fit, two or three get 48px. The
+        // block is centred in PageHeight minus the hint strip every page with
+        // a tip carries, and the first control starts below the strip with
+        // PageFirstRowTop clearance: a control flush at y=28 drags its 32px
+        // title up to y=26 and the strip's wrapped text lands on it.
         private static int RowTop(int index, int count)
         {
             int step = count >= 4 ? 36 : 48;
-            return Math.Max(2, (150 - count * step) / 2) + index * step;
+            int first = PageFirstRowTop +
+                Math.Max(0, (PageHeight - PageFirstRowTop - 2 - count * step) / 2);
+            return first + index * step;
         }
 
         private SetupSelect AddRow(Panel page, int index, int count, string title,
@@ -1061,6 +1343,11 @@ namespace BasaltLauncher
         // decoding page: a caller-supplied top offset and row pitch (the tip
         // strip occupies the top of the page), a detail label captured for
         // later refresh, and per-option popup explanations.
+        //
+        // Geometry: `top` is where the CONTROL sits. The title label is
+        // centred on it (TitleInset) and the reference column starts at the
+        // same line, both 32px tall so a CJK title such as "MTP 草稿上限"
+        // renders on one line instead of wrapping into the next row.
         private SetupSelect AddRow(Panel page, int index, int count, string title,
             string detail, string[] labels, int selected, string displayText,
             Action<int> changed, string[] optionDetails, int topOverride,
@@ -1069,11 +1356,11 @@ namespace BasaltLauncher
             int top = topOverride > 0
                 ? topOverride + index * stepOverride
                 : RowTop(index, count);
-            AddLabel(page, title, 0, top, 148, 18, 8.8F,
-                Color.FromArgb(226, 233, 241), true);
+            AddLabel(page, title, TitleLeft, top + TitleInset, TitleWidth,
+                RowLabelHeight, 8.8F, Color.FromArgb(226, 233, 241), true);
             var select = new SetupSelect();
-            select.Location = new Point(150, top - 2);
-            select.Size = new Size(154, 28);
+            select.Location = new Point(ControlLeft, top);
+            select.Size = new Size(ControlWidth, RowControlHeight);
             select.Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular,
                 GraphicsUnit.Point);
             // displayText lets the caller show an aligned label (e.g. the
@@ -1095,8 +1382,9 @@ namespace BasaltLauncher
                 }, optionDetails);
             };
             page.Controls.Add(select);
-            detailLabel = AddLabel(page, detail, 312, top - 2, 122, 28, 6.7F,
-                Color.FromArgb(106, 119, 133), false);
+            detailLabel = AddLabel(page, detail, DetailLeft, top, DetailWidth,
+                RowLabelHeight, 6.7F, Color.FromArgb(106, 119, 133), false);
+            detailLabel.TextAlign = ContentAlignment.TopLeft;
             return select;
         }
 
