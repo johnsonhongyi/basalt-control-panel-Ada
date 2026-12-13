@@ -2851,6 +2851,75 @@ internal static class RuntimeChecks
     // guard events the user actually reported, the advice list, the trim
     // response parser and the two UI seams (the guard labels under the RAM
     // reserve field, the footer hint in the control panel).
+    // Window position persistence: a moved window's spot is saved to
+    // control_prefs.ini on close and restored on the next open; with no
+    // saved value the window falls back to its default centring.
+    private static void WindowPositionChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string prefs = LauncherStorage.PrefsWritePath;
+        string key = "window_pos_AutoStopForm";
+        // Clear any value a previous run left behind so the first assertion
+        // starts from "no saved position".
+        LauncherStorage.WriteValue(prefs, key, "");
+
+        // With nothing saved the window centres (savedPosition stays null).
+        using (var fresh = new AutoStopForm(30))
+        {
+            fresh.Show();
+            var saved = (Point?)typeof(ScaledForm).GetField("savedPosition",
+                System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic).GetValue(fresh);
+            Assert(!saved.HasValue,
+                "A first-run window has no saved position and centres");
+            fresh.Close();
+        }
+
+        // Save a spot, close, reopen: the new window restores it.
+        LauncherStorage.WriteValue(prefs, key, "123,456");
+        using (var restored = new AutoStopForm(30))
+        {
+            restored.Show();
+            var saved = (Point?)typeof(ScaledForm).GetField("savedPosition",
+                System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic).GetValue(restored);
+            Assert(saved.HasValue && saved.Value.X == 123 && saved.Value.Y == 456,
+                "A saved position is read back on open");
+            // The window is placed at the saved spot (clamped on-screen),
+            // not re-centred.
+            Rectangle work = Screen.PrimaryScreen.WorkingArea;
+            Assert(restored.Left >= work.Left && restored.Top >= work.Top,
+                "The restored window sits inside the working area");
+            restored.Close();
+        }
+
+        // Closing a moved window writes its current spot back.
+        LauncherStorage.WriteValue(prefs, key, "");
+        using (var moved = new AutoStopForm(30))
+        {
+            moved.Show();
+            moved.Location = new Point(200, 180);
+            moved.Close();
+        }
+        string stored = LauncherStorage.ReadValue(prefs, key);
+        Assert(stored.StartsWith("200,") || stored.StartsWith("200,"),
+            "Closing persists the window's current position: " + stored);
+
+        // A malformed value is ignored, not thrown.
+        LauncherStorage.WriteValue(prefs, key, "not,a,position");
+        using (var bad = new AutoStopForm(30))
+        {
+            bad.Show();
+            var saved = (Point?)typeof(ScaledForm).GetField("savedPosition",
+                System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic).GetValue(bad);
+            Assert(!saved.HasValue,
+                "A malformed saved position falls back to centring");
+            bad.Close();
+        }
+        LauncherStorage.WriteValue(prefs, key, "");
+    }
+
     private static void MemoryGuardAdvisorChecks(string root)
     {
         Directory.CreateDirectory(root);
@@ -3625,6 +3694,7 @@ internal static class RuntimeChecks
             GuidedPresetChecks(Path.Combine(root, "guided presets"));
             SpecAdvisorChecks(Path.Combine(root, "spec advisor"));
             MemoryGuardAdvisorChecks(Path.Combine(root, "memory guard"));
+            WindowPositionChecks(Path.Combine(root, "window position"));
             PowerButtonKeeperChecks(Path.Combine(root, "power buttons"));
             ReasoningStrengthChecks(Path.Combine(root, "reasoning"));
             AgentPresetChecks(Path.Combine(root, "agent presets"));

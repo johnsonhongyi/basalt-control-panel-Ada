@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -64,7 +65,21 @@ namespace BasaltLauncher
         private bool applyingScale;
         private bool windowShown;
         private int layoutEpoch;
+        // Last window position saved on close, restored on the next open.
+        // Null when no position has ever been saved, in which case the
+        // default centring applies. See WindowPositionKey for the ini key.
+        private Point? savedPosition;
         internal float EffectiveScale { get; private set; }
+
+        /// <summary>
+        /// The control_prefs.ini key this window's position is stored under.
+        /// Defaults to the concrete form type name so every window keeps its
+        /// own spot; override only when two forms should share a position.
+        /// </summary>
+        protected virtual string WindowPositionKey
+        {
+            get { return GetType().Name; }
+        }
 
         protected ScaledForm()
         {
@@ -137,9 +152,61 @@ namespace BasaltLauncher
                 designSize = ClientSize;
                 designFont = Font;
                 CaptureLayout(this);
+                savedPosition = ReadSavedPosition();
                 ApplyUiScale(Owner ?? this, true, null, null);
             }
             base.OnLoad(e);
+        }
+
+        // Reads this window's last position from control_prefs.ini. Returns
+        // null when nothing was saved (first run) or the value is malformed,
+        // so the caller falls back to centring.
+        private Point? ReadSavedPosition()
+        {
+            try
+            {
+                string raw = LauncherStorage.ReadValue(
+                    LauncherStorage.PrefsReadPath, "window_pos_" + WindowPositionKey);
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    return null;
+                }
+                string[] parts = raw.Split(',');
+                if (parts.Length != 2)
+                {
+                    return null;
+                }
+                int x, y;
+                if (!int.TryParse(parts[0].Trim(), out x) ||
+                    !int.TryParse(parts[1].Trim(), out y))
+                {
+                    return null;
+                }
+                return new Point(x, y);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // Writes the current window position so the next open restores it.
+        // Called on close; a failed write is harmless (the next open just
+        // centres). Minimized/maximized windows store their restore bounds.
+        private void SavePosition()
+        {
+            try
+            {
+                Rectangle bounds = WindowState == FormWindowState.Normal
+                    ? Bounds : RestoreBounds;
+                LauncherStorage.WriteValue(LauncherStorage.PrefsWritePath,
+                    "window_pos_" + WindowPositionKey,
+                    bounds.X.ToString(CultureInfo.InvariantCulture) + "," +
+                    bounds.Y.ToString(CultureInfo.InvariantCulture));
+            }
+            catch
+            {
+            }
         }
 
         protected override void OnShown(EventArgs e)
@@ -153,6 +220,16 @@ namespace BasaltLauncher
             fitPositionOnRefresh = false;
             windowShown = true;
             base.OnShown(e);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            // Persist the spot the user left the window at so the next open
+            // restores it. Saving on close (not on every move) keeps the ini
+            // write to one per session and captures the final, settled
+            // position rather than an intermediate drag frame.
+            SavePosition();
+            base.OnFormClosing(e);
         }
 
         internal Font ScaledFont(Font source)
@@ -218,7 +295,14 @@ namespace BasaltLauncher
 
                 if (initial)
                 {
-                    if (Owner != null)
+                    if (savedPosition.HasValue)
+                    {
+                        // A previously saved spot wins over centring; the
+                        // clamp below still pulls it back on-screen if the
+                        // monitor layout changed since it was saved.
+                        suggestedLocation = savedPosition;
+                    }
+                    else if (Owner != null)
                     {
                         CenterToParent();
                     }
