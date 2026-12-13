@@ -1020,6 +1020,11 @@ internal static class RuntimeChecks
             defaults.Prefill == "auto" && defaults.Spec == -1 && defaults.SuffixDraft == 0 &&
             defaults.MaxRunning == 1 && defaults.PrefillCpuSharePercent == 60,
             "Reset defaults match the recommended tuning");
+        Assert(defaults.ReasoningBudgetTokens == 8192 &&
+            defaults.ThinkingLoopTokens == 256 &&
+            defaults.ReasoningEffort == "" && defaults.ThinkingMaxCodeblocks == 0 &&
+            defaults.AnswerRoom == "",
+            "Reset defaults cap the thinking budget at 8192 (not follow engine)");
 
         string flashNext = CreateModel(Path.Combine(root, "models", "qwen-flash-next.basalt"),
             "qwen4exp", 262144, true, true, true);

@@ -63,7 +63,12 @@ namespace BasaltLauncher
         public int ThinkingMaxCodeblocks;
         public bool SupportsReasoningBudgetTokens;
         // -1 = not chosen (omit). 0 = unlimited. A number is a hard budget.
-        public int ReasoningBudgetTokens = -1;
+        // The default is a concrete 8192-token cap: with no budget the model
+        // lets its thinking context grow without bound, which inflates the
+        // context and drops decode to 30-60 tok/s. 8192 keeps long runs fast
+        // without starving deep reasoning; the dropdown still offers
+        // -1 (follow engine) and 0 (unlimited) for those who want them.
+        public int ReasoningBudgetTokens = 8192;
         public bool SupportsAnswerRoom;
         // "" = not chosen (omit). "auto" or a number string.
         public string AnswerRoom = "";
@@ -1084,9 +1089,10 @@ namespace BasaltLauncher
             tuning.ConversationCacheMib = 0;
             tuning.ConversationCacheDiskMib = 0;
             // Reasoning strength defaults: no effort key (template decides),
-            // engine-default loop cap, no code-block cap, no budget, "auto"
-            // answer room. The knobs are config-schema keys served by the
-            // Python server, so the support flags default to true.
+            // engine-default loop cap, no code-block cap, a concrete 8192
+            // thinking budget (not "follow engine"), "auto" answer room.
+            // The knobs are config-schema keys served by the Python server,
+            // so the support flags default to true.
             tuning.SupportsReasoningEffort = true;
             tuning.SupportsThinkingLoopTokens = true;
             tuning.SupportsThinkingMaxCodeblocks = true;
@@ -1095,7 +1101,7 @@ namespace BasaltLauncher
             tuning.ReasoningEffort = "";
             tuning.ThinkingLoopTokens = 256;
             tuning.ThinkingMaxCodeblocks = 0;
-            tuning.ReasoningBudgetTokens = -1;
+            tuning.ReasoningBudgetTokens = 8192;
             tuning.AnswerRoom = "";
             if (info != null && info.Valid)
             {
@@ -2269,7 +2275,7 @@ namespace BasaltLauncher
         private bool supportsThinkingMaxCodeblocks;
         private int thinkingMaxCodeblocks;
         private bool supportsReasoningBudgetTokens;
-        private int reasoningBudgetTokens = -1;
+        private int reasoningBudgetTokens = 8192;
         private bool supportsAnswerRoom;
         private string answerRoom = "";
         private CardPanel reasoningCard;
