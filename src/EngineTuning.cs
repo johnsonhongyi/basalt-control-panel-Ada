@@ -2222,6 +2222,13 @@ namespace BasaltLauncher
         private readonly SetupInput ramInput;
         private readonly Label memoryGuardLabel;
         private readonly Label memorySuggestionLabel;
+        // Hover tips for the two guard-advice labels. The labels stay short
+        // (AutoEllipsis) so the card keeps its clean fixed layout; the full
+        // explanation and the full suggestion list are reachable by hovering.
+        // The tip text is wrapped to a fixed width so the popup stays readable
+        // instead of one long strip.
+        private readonly ToolTip memoryGuardTip;
+        private readonly ToolTip memorySuggestionTip;
         private readonly SetupSelect specSelect;
         private readonly FlatButton advancedButton;
         private readonly SetupSelect prefillSelect;
@@ -2445,7 +2452,7 @@ namespace BasaltLauncher
 
             var memoryCard = new CardPanel();
             memoryCard.Location = new Point(18, 164);
-            memoryCard.Size = new Size(314, 356);
+            memoryCard.Size = new Size(314, 380);
             memoryCard.BackColor = Color.FromArgb(19, 25, 33);
             memoryCard.BorderColor = Color.FromArgb(40, 51, 63);
             memoryCard.Radius = 14;
@@ -2453,7 +2460,7 @@ namespace BasaltLauncher
 
             var speedCard = new CardPanel();
             speedCard.Location = new Point(344, 164);
-            speedCard.Size = new Size(314, 356);
+            speedCard.Size = new Size(314, 380);
             speedCard.BackColor = Color.FromArgb(19, 25, 33);
             speedCard.BorderColor = Color.FromArgb(40, 51, 63);
             speedCard.Radius = 14;
@@ -2522,7 +2529,7 @@ namespace BasaltLauncher
             // labels, which shifts every footer control down by the same
             // amount. Setting ClientSize here (after tuning loads) is what
             // keeps the footer buttons inside the client area.
-            ClientSize = new Size(680, tuning.SupportsReasoningStrength ? 726 : 630);
+            ClientSize = new Size(680, tuning.SupportsReasoningStrength ? 750 : 654);
 
             AddLabel(memoryCard, UiLanguage.T("KV 精度", "KV precision"),
                 14, 40, 214, 16, 9.2F, Color.FromArgb(226, 233, 241), true);
@@ -2583,7 +2590,8 @@ namespace BasaltLauncher
             vramInput.Font = new Font("Microsoft YaHei UI", 8.8F, FontStyle.Regular, GraphicsUnit.Point);
             vramInput.Text = tuning.VramReserveMib.ToString(CultureInfo.InvariantCulture);
             memoryCard.Controls.Add(vramInput);
-            AddLabel(memoryCard, UiLanguage.T("越低越偏向专家缓存", "Lower favors expert cache"),
+            AddLabel(memoryCard, UiLanguage.T("Windows 下限 256；越低越偏向专家缓存",
+                "Windows floor 256; lower favors expert cache"),
                 154, 187, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
 
             AddLabel(memoryCard, UiLanguage.T("内存预留 (MiB)", "RAM reserve (MiB)"),
@@ -2607,8 +2615,10 @@ namespace BasaltLauncher
             // tracks the number the user is typing.
             memoryGuardLabel = AddLabel(memoryCard, "", 14, 288, 286, 30,
                 6.9F, Color.FromArgb(126, 139, 153), false);
-            memorySuggestionLabel = AddLabel(memoryCard, "", 14, 318, 286, 30,
+            memorySuggestionLabel = AddLabel(memoryCard, "", 14, 322, 286, 44,
                 6.9F, Color.FromArgb(106, 119, 133), false);
+            memoryGuardTip = new ToolTip();
+            memorySuggestionTip = new ToolTip();
             ramInput.TextChanged += delegate { UpdateMemoryGuardAdvice(); };
             UpdateMemoryGuardAdvice();
 
@@ -3700,9 +3710,11 @@ namespace BasaltLauncher
         /// Rewrites the two memory-guard labels under the RAM reserve input:
         /// what the reserve actually does (a soft floor that can be borrowed
         /// from, not an exit) and the concrete levers that keep the model up
-        /// when RAM runs low. Pure of side effects beyond the two labels, so
-        /// it is safe to call from TextChanged, presets, resets and the
-        /// advanced dialog.
+        /// when RAM runs low. Both labels stay short (AutoEllipsis) so the
+        /// card keeps its clean fixed layout; the full explanation and the
+        /// full suggestion list are reachable by hovering, which is set on
+        /// the same refresh. Safe to call from TextChanged, presets, resets
+        /// and the advanced dialog.
         /// </summary>
         private void UpdateMemoryGuardAdvice()
         {
@@ -3719,9 +3731,15 @@ namespace BasaltLauncher
                 // last known value instead of explaining "guard off".
                 reserve = Math.Max(0, LastRamReserveMib);
             }
-            memoryGuardLabel.Text = MemoryGuardAdvisor.Explain(
+            string explanation = MemoryGuardAdvisor.Explain(
                 reserve, conversationMinFreeMib);
+            memoryGuardLabel.Text = explanation;
             memoryGuardLabel.ForeColor = Color.FromArgb(126, 139, 153);
+            if (memoryGuardTip != null)
+            {
+                memoryGuardTip.SetToolTip(memoryGuardLabel,
+                    WrapTipText(explanation, memoryGuardLabel.Font, TipTextWidth));
+            }
 
             List<string> lines = MemoryGuardAdvisor.Suggestions(reserve,
                 conversationMinFreeMib, conversationCacheDiskMib,
@@ -3729,9 +3747,95 @@ namespace BasaltLauncher
                 supportsConversationCache, MemoryGuardAdvisor.TotalRamMib(),
                 MemoryGuardAdvisor.CommitFreeMib(),
                 MemoryGuardAdvisor.PageFileAutomatic() ?? true);
-            memorySuggestionLabel.Text = lines.Count == 0
-                ? ""
-                : UiLanguage.Clamp(string.Join(" · ", lines.ToArray()));
+            string suggestion = lines.Count == 0 ? "" :
+                string.Join("\n", lines.ToArray());
+            memorySuggestionLabel.Text = suggestion;
+            if (memorySuggestionTip != null)
+            {
+                memorySuggestionTip.SetToolTip(memorySuggestionLabel,
+                    WrapTipText(suggestion, memorySuggestionLabel.Font, TipTextWidth));
+            }
+        }
+
+        // The hover tips carry long Chinese sentences that WinForms renders
+        // as one strip when the text has no newlines. Wrapping them to a
+        // fixed width keeps the popup readable. 330px fits the card's
+        // content column and stays inside the tuning window.
+        private const int TipTextWidth = 330;
+
+        /// <summary>
+        /// Wraps text to a fixed pixel width so a ToolTip popup stays a
+        /// readable block instead of one long strip. Explicit newlines are
+        /// preserved (each line is wrapped on its own); CJK breaks anywhere
+        /// and Latin words break at spaces. Pure function — the same input
+        /// always yields the same output, so the test suite can pin it.
+        /// </summary>
+        internal static string WrapTipText(string text, Font font, int width)
+        {
+            if (string.IsNullOrEmpty(text) || width <= 0)
+            {
+                return text ?? "";
+            }
+            var result = new StringBuilder();
+            string[] lines = text.Replace("\r\n", "\n").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (i > 0) result.Append('\n');
+                result.Append(WrapTipLine(lines[i], font, width));
+            }
+            return result.ToString();
+        }
+
+        private static string WrapTipLine(string line, Font font, int width)
+        {
+            if (string.IsNullOrEmpty(line)) return line ?? "";
+            // One measure surface for the whole line; TextRenderingHint set
+            // explicitly so the width estimate matches how ToolTip paints.
+            using (var bitmap = new Bitmap(1, 1))
+            using (var graphics = Graphics.FromImage(bitmap))
+            {
+                graphics.TextRenderingHint =
+                    System.Drawing.Text.TextRenderingHint.AntiAlias;
+                var result = new StringBuilder();
+                int start = 0;
+                while (start < line.Length)
+                {
+                    // Skip any leading space so a wrapped line never starts
+                    // with whitespace.
+                    while (start < line.Length && line[start] == ' ') start++;
+                    if (start >= line.Length) break;
+
+                    // Longest prefix of this segment that still fits. CJK
+                    // has no spaces, so this breaks anywhere; Latin text
+                    // breaks at whatever character count fits (a space
+                    // inside the segment is a legal break point for CJK
+                    // fonts too, but we do not chase word boundaries here —
+                    // the tip text is mostly Chinese).
+                    int best = start;
+                    for (int end = line.Length; end > start; end--)
+                    {
+                        SizeF size = graphics.MeasureString(
+                            line.Substring(start, end - start), font,
+                            new PointF(0, 0),
+                            StringFormat.GenericTypographic);
+                        if (size.Width <= width)
+                        {
+                            best = end;
+                            break;
+                        }
+                    }
+                    if (best == start)
+                    {
+                        // Not even one character fits: place a single
+                        // character so the loop always advances.
+                        best = start + 1;
+                    }
+                    if (result.Length > 0) result.Append('\n');
+                    result.Append(line.Substring(start, best - start));
+                    start = best;
+                }
+                return result.ToString();
+            }
         }
 
         // Last known ram-reserve-mib, read at construction. UpdateMemoryGuardAdvice

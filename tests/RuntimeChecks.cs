@@ -3060,6 +3060,80 @@ internal static class RuntimeChecks
             Assert(guardLabel.Text.Contains("2048") &&
                 guardLabel.Text.Contains("30"),
                 "Restoring the value restores the advice");
+
+            // --- The hover tips are wrapped to a fixed width ---------------
+            // A long Chinese sentence rendered as one strip is unreadable;
+            // the tip text must be broken into short lines and the popup
+            // must stay within the card's width.
+            using (var tipFont = new Font("Microsoft YaHei UI",
+                6.9F, FontStyle.Regular, GraphicsUnit.Point))
+            {
+                string longText = string.Empty;
+                for (int i = 0; i < 6; i++)
+                {
+                    longText += "这是一段很长的中文提示文本需要被折行显示得友好一些";
+                }
+                // Measure how many characters 330px actually holds at this
+                // font size so the assertion below stays honest across DPI.
+                int charsPerLine;
+                using (var bmp = new Bitmap(1, 1))
+                using (var gr = Graphics.FromImage(bmp))
+                {
+                    gr.TextRenderingHint =
+                        System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    charsPerLine = 1;
+                    while (charsPerLine < longText.Length &&
+                        gr.MeasureString(longText.Substring(0, charsPerLine + 1),
+                            tipFont, new PointF(0, 0),
+                            StringFormat.GenericTypographic).Width <= 330)
+                    {
+                        charsPerLine++;
+                    }
+                }
+                string wrapped = EngineTuningForm.WrapTipText(longText, tipFont, 330);
+                Assert(wrapped.Contains("\n"),
+                    "A long tip is broken into multiple lines");
+                // Every produced line must be a non-empty prefix of the
+                // original; its width must fit inside the budget (checked
+                // by measuring, not by character count, so DPI is honest).
+                int consumed = 0;
+                using (var bmp = new Bitmap(1, 1))
+                using (var gr = Graphics.FromImage(bmp))
+                {
+                    gr.TextRenderingHint =
+                        System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    foreach (string wrappedLine in wrapped.Split('\n'))
+                    {
+                        bool prefixOk = consumed + wrappedLine.Length <= longText.Length &&
+                            string.Compare(longText, consumed, wrappedLine, 0,
+                                wrappedLine.Length, StringComparison.Ordinal) == 0;
+                        float lineWidth = gr.MeasureString(wrappedLine, tipFont,
+                            new PointF(0, 0), StringFormat.GenericTypographic).Width;
+                        Assert(wrappedLine.Length > 0 && prefixOk &&
+                            lineWidth <= 330.5F,
+                            "Each wrapped tip line stays within the width budget (" +
+                            lineWidth.ToString("F0") + "px): '" + wrappedLine + "'");
+                        consumed += wrappedLine.Length;
+                    }
+                }
+                Assert(consumed == longText.Length,
+                    "Wrapping preserves every character of the tip");
+                // Explicit newlines survive: each original line is wrapped
+                // on its own, never merged.
+                string multiline = "第一行内容\n第二行内容";
+                string wrappedMulti = EngineTuningForm.WrapTipText(multiline, tipFont, 330);
+                Assert(wrappedMulti.Contains("\n") &&
+                    wrappedMulti.Split('\n').Length >= 2,
+                    "Explicit newline is preserved through wrapping");
+                // Short text is returned unchanged (no spurious breaks).
+                Assert(EngineTuningForm.WrapTipText("短文本", tipFont, 330) == "短文本",
+                    "A short tip is returned unchanged");
+                // Empty/null input is safe.
+                Assert(EngineTuningForm.WrapTipText("", tipFont, 330) == "",
+                    "An empty tip stays empty");
+                Assert(EngineTuningForm.WrapTipText(null, tipFont, 330) == "",
+                    "A null tip stays empty");
+            }
         }
 
         // --- The control panel footer hint -----------------------------------
