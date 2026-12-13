@@ -3582,6 +3582,36 @@ internal static class RuntimeChecks
             Environment.SetEnvironmentVariable("CODEX_HOME", null);
         }
 
+        // --- WorkBuddy ---
+        string wbHome = Path.Combine(root, "wb-home");
+        Directory.CreateDirectory(Path.Combine(wbHome, ".workbuddy"));
+        Environment.SetEnvironmentVariable("WORKBUDDY_HOME", wbHome);
+        try
+        {
+            var wbBefore = AgentPresets.Inspect(AgentPresetKind.WorkBuddy);
+            Assert(!wbBefore.Ready,
+                "A fresh WorkBuddy home reports no Basalt config");
+
+            var wbOutcome = AgentPresets.Configure(AgentPresetKind.WorkBuddy,
+                baseUrl, "local", model);
+            Assert(wbOutcome.Applied, "WorkBuddy configure writes the config: " + wbOutcome.Message);
+            string modelsJson = File.ReadAllText(
+                Path.Combine(wbHome, ".workbuddy", "models.json"));
+            Assert(modelsJson.Contains("\"supportedEfforts\"") &&
+                modelsJson.Contains("none") && modelsJson.Contains("medium") &&
+                modelsJson.Contains("xhigh") && modelsJson.Contains("max") &&
+                modelsJson.Contains("\"canDisableThinking\":true"),
+                "WorkBuddy reasoning mirrors the server's six effort tiers");
+
+            var wbAfter = AgentPresets.Inspect(AgentPresetKind.WorkBuddy);
+            Assert(wbAfter.Ready && wbAfter.HasBasalt,
+                "WorkBuddy reports ready after configure");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("WORKBUDDY_HOME", null);
+        }
+
         // --- Antigravity ---
         string agyHome = Path.Combine(root, "agy-home");
         Directory.CreateDirectory(Path.Combine(agyHome, "config"));

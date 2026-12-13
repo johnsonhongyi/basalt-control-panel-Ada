@@ -56,7 +56,16 @@ namespace BasaltLauncher
 
         private static string Home
         {
-            get { return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); }
+            get
+            {
+                // WORKBUDDY_HOME overrides the user profile so the test suite
+                // can point the WorkBuddy preset at a temp folder, the same
+                // pattern CODEX_HOME / ANTIGRAVITY_HOME use.
+                string configured = Environment.GetEnvironmentVariable("WORKBUDDY_HOME");
+                return string.IsNullOrWhiteSpace(configured)
+                    ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+                    : configured;
+            }
         }
 
         // Codex reads ~/.codex/config.toml; the CODEX_HOME environment
@@ -467,13 +476,18 @@ namespace BasaltLauncher
             target["supportsReasoning"] = true;
             target["useCustomProtocol"] = false;
 
+            // Mirror the server's own capability report (/v1/models lists
+            // reasoning.supported_efforts, Qwen4: none/low/medium/high/xhigh/
+            // max) instead of a hard-coded list, so WorkBuddy's picker offers
+            // every tier the engine accepts. medium and xhigh are accepted
+            // keys; the server maps medium->high and xhigh->xhigh for Qwen4.
             var reasoning = new Dictionary<string, object>();
-            bool qwen4 = IsQwen4Model(model);
             reasoning["defaultEffort"] = "max";
-            reasoning["supportedEfforts"] = qwen4
-                ? new ArrayList { "low", "high", "max" }
-                : new ArrayList { "low", "medium", "high", "max" };
-            reasoning["canDisableThinking"] = false;
+            reasoning["supportedEfforts"] = new ArrayList
+            {
+                "none", "low", "medium", "high", "xhigh", "max"
+            };
+            reasoning["canDisableThinking"] = true;
             target["reasoning"] = reasoning;
             target["maxInputTokens"] = 524000;
             target["maxOutputTokens"] = 65536;
