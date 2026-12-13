@@ -7385,13 +7385,12 @@ namespace BasaltLauncher
             presetTitle.Text = "一键接入";
             Controls.Add(presetTitle);
 
-            // Two rows of two cards: the second row holds the clients whose
-            // config files the console can write directly (Codex writes
-            // ~/.codex/config.toml, Antigravity writes ~/.gemini/config).
+            // Three cards: the second row holds the clients whose config
+            // files the console can write directly (WorkBuddy writes
+            // ~/.workbuddy-ai/models.json).
             AddPresetCard(AgentPresetKind.DeepSeekHarness, "DeepSeek Harness", 20, 212, 202);
             AddPresetCard(AgentPresetKind.WorkBuddy, "WorkBuddy", 248, 212, 202);
-            AddPresetCard(AgentPresetKind.Codex, "Codex", 20, 298, 212);
-            AddPresetCard(AgentPresetKind.Antigravity, "Antigravity", 248, 298, 212);
+            AddPresetCard(AgentPresetKind.Qoder, "Qoder", 20, 298, 212);
 
             var note = new Label();
             note.AutoSize = false;

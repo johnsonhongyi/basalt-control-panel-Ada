@@ -3740,78 +3740,15 @@ internal static class RuntimeChecks
         }
     }
 
-    // Verifies the one-click agent presets for Codex (~/.codex/config.toml)
-    // and Antigravity (~/.gemini/config/config.json): detection, configure,
-    // ready-state, port retarget and undo. CODEX_HOME / ANTIGRAVITY_HOME are
-    // pointed at a temp folder so the real user config is never touched.
+    // Verifies the one-click agent presets for WorkBuddy
+    // (~/.workbuddy-ai/models.json + ~/.workbuddy/models.json): detection,
+    // configure, ready-state, drift realign and undo. WORKBUDDY_HOME points
+    // at a temp folder so the real user config is never touched.
     private static void AgentPresetChecks(string root)
     {
         Directory.CreateDirectory(root);
         string baseUrl = "http://127.0.0.1:" + ServerEndpoint.Port + "/v1";
         string model = "Qwen4-35B-A3B";
-
-        // --- Codex ---
-        string codexHome = Path.Combine(root, "codex-home");
-        Directory.CreateDirectory(codexHome);
-        Environment.SetEnvironmentVariable("CODEX_HOME", codexHome);
-        try
-        {
-            var before = AgentPresets.Inspect(AgentPresetKind.Codex);
-            Assert(!before.Ready && !before.HasBasalt,
-                "A fresh Codex home reports no Basalt config");
-
-            var outcome = AgentPresets.Configure(AgentPresetKind.Codex,
-                baseUrl, "local", model);
-            Assert(outcome.Applied, "Codex configure writes the config: " + outcome.Message);
-            string toml = File.ReadAllText(Path.Combine(codexHome, "config.toml"));
-            Assert(toml.Contains("model_provider = \"basalt\"") &&
-                toml.Contains("model = \"Qwen4-35B-A3B\"") &&
-                toml.Contains("model_reasoning_effort = \"high\"") &&
-                toml.Contains("[model_providers.basalt]") &&
-                toml.Contains("base_url = \"" + baseUrl + "\"") &&
-                toml.Contains("wire_api = \"chat\""),
-                "Codex config.toml carries the Basalt provider and reasoning effort");
-
-            var after = AgentPresets.Inspect(AgentPresetKind.Codex);
-            Assert(after.Ready && after.HasBasalt,
-                "Codex reports ready after configure");
-
-            // An existing config with other top-level keys keeps them.
-            string configPath = Path.Combine(codexHome, "config.toml");
-            File.WriteAllText(configPath,
-                "model = \"gpt-6-luna\"\n" +
-                "model_provider = \"openai\"\n" +
-                "model_reasoning_effort = \"low\"\n" +
-                "\n[desktop]\nconversationDetailMode = \"STEPS_PROSE\"\n");
-            var reapply = AgentPresets.Configure(AgentPresetKind.Codex,
-                baseUrl, "local", model);
-            Assert(reapply.Applied, "Re-apply over an existing Codex config succeeds");
-            toml = File.ReadAllText(configPath);
-            Assert(toml.Contains("[desktop]") &&
-                toml.Contains("conversationDetailMode = \"STEPS_PROSE\"") &&
-                toml.Contains("model_provider = \"basalt\"") &&
-                toml.Contains("model_reasoning_effort = \"high\""),
-                "Re-apply rewrites only the Basalt keys and keeps the rest");
-
-            // Port retarget rewrites the loopback URL only.
-            AgentPresets.Retarget(ServerEndpoint.Port, ServerEndpoint.Port + 1);
-            toml = File.ReadAllText(configPath);
-            Assert(toml.Contains("http://127.0.0.1:" + (ServerEndpoint.Port + 1) + "/v1"),
-                "Codex retarget moves the Basalt URL to the new port");
-            AgentPresets.Retarget(ServerEndpoint.Port + 1, ServerEndpoint.Port);
-
-            var undo = AgentPresets.Undo(AgentPresetKind.Codex);
-            Assert(undo.Applied, "Codex undo removes the Basalt config: " + undo.Message);
-            toml = File.ReadAllText(configPath);
-            Assert(!toml.Contains("[model_providers.basalt]") &&
-                !toml.Contains("model_provider = \"basalt\"") &&
-                toml.Contains("[desktop]"),
-                "Codex undo drops the Basalt keys and keeps the rest");
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("CODEX_HOME", null);
-        }
 
         // --- WorkBuddy ---
         // The app reads ~/.workbuddy-ai/models.json; ~/.workbuddy/models.json
@@ -3833,10 +3770,11 @@ internal static class RuntimeChecks
             string modelsJson = File.ReadAllText(
                 Path.Combine(wbHome, ".workbuddy", "models.json"));
             Assert(modelsJson.Contains("\"supportedEfforts\"") &&
-                modelsJson.Contains("none") && modelsJson.Contains("medium") &&
+                modelsJson.Contains("none") &&
+                !modelsJson.Contains("medium") &&
                 modelsJson.Contains("xhigh") && modelsJson.Contains("max") &&
                 modelsJson.Contains("\"canDisableThinking\":true"),
-                "WorkBuddy reasoning mirrors the server's six effort tiers");
+                "WorkBuddy reasoning mirrors the server's aligned Qwen4 effort tiers");
             // The live file the app reads gets the same content, even though
             // neither .workbuddy-ai existed before.
             string aiJson = File.ReadAllText(
@@ -3927,60 +3865,6 @@ internal static class RuntimeChecks
         finally
         {
             Environment.SetEnvironmentVariable("WORKBUDDY_HOME", null);
-        }
-
-        // --- Antigravity ---
-        string agyHome = Path.Combine(root, "agy-home");
-        Directory.CreateDirectory(Path.Combine(agyHome, "config"));
-        Environment.SetEnvironmentVariable("ANTIGRAVITY_HOME", agyHome);
-        try
-        {
-            var before = AgentPresets.Inspect(AgentPresetKind.Antigravity);
-            Assert(!before.Ready && !before.HasBasalt,
-                "A fresh Antigravity home reports no Basalt config");
-
-            var outcome = AgentPresets.Configure(AgentPresetKind.Antigravity,
-                baseUrl, "local", model);
-            Assert(outcome.Applied, "Antigravity configure writes the config: " + outcome.Message);
-            string json = File.ReadAllText(Path.Combine(agyHome, "config", "config.json"));
-            Assert(json.Contains("\"modelProvider\"") && json.Contains("\"basalt\"") &&
-                json.Contains("\"basaltModels\"") && json.Contains(baseUrl) &&
-                json.Contains("\"reasoningEffort\"") && json.Contains("\"high\""),
-                "Antigravity config.json carries the Basalt model list");
-
-            var after = AgentPresets.Inspect(AgentPresetKind.Antigravity);
-            Assert(after.Ready && after.HasBasalt,
-                "Antigravity reports ready after configure");
-
-            // Existing userSettings keys survive a re-apply.
-            string configPath = Path.Combine(agyHome, "config", "config.json");
-            File.WriteAllText(configPath,
-                "{\"userSettings\":{\"themeMode\":\"THEME_MODE_DARK\"},\"plugins\":{}}");
-            var reapply = AgentPresets.Configure(AgentPresetKind.Antigravity,
-                baseUrl, "local", model);
-            Assert(reapply.Applied, "Re-apply over an existing Antigravity config succeeds");
-            json = File.ReadAllText(configPath);
-            Assert(json.Contains("THEME_MODE_DARK") && json.Contains("\"plugins\"") &&
-                json.Contains("\"modelProvider\"") && json.Contains("\"basaltModels\""),
-                "Antigravity re-apply keeps unrelated settings");
-
-            // Port retarget rewrites the loopback URL only.
-            AgentPresets.Retarget(ServerEndpoint.Port, ServerEndpoint.Port + 1);
-            json = File.ReadAllText(configPath);
-            Assert(json.Contains("http://127.0.0.1:" + (ServerEndpoint.Port + 1) + "/v1"),
-                "Antigravity retarget moves the Basalt URL to the new port");
-            AgentPresets.Retarget(ServerEndpoint.Port + 1, ServerEndpoint.Port);
-
-            var undo = AgentPresets.Undo(AgentPresetKind.Antigravity);
-            Assert(undo.Applied, "Antigravity undo removes the Basalt config: " + undo.Message);
-            json = File.ReadAllText(configPath);
-            Assert(!json.Contains("basaltModels") && !json.Contains("\"modelProvider\"") &&
-                json.Contains("THEME_MODE_DARK"),
-                "Antigravity undo drops the Basalt keys and keeps the rest");
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("ANTIGRAVITY_HOME", null);
         }
     }
 
