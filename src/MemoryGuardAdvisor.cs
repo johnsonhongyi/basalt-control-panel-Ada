@@ -40,6 +40,16 @@ namespace BasaltLauncher
         internal const int DiskTierFloorMib = 1024;   // disk tier floor = reserve + 1 GiB
         internal const int HardFloorMinimumMib = 1024;
 
+        // ---- Defaults the memory-optimisation UI suggests -------------------
+        // The advisor's own recommended values. Every control the UI offers
+        // starts here, so a user who never edits anything lands on a working
+        // configuration: a 4096 MiB disk tier is the floor the suggestion text
+        // already names ("set 4096+"), and a 16 GiB resident cap is generous
+        // enough for expert models while staying far below the "too high is
+        // refused" ceiling the advanced tab warns about.
+        internal const int RecommendedDiskTierMib = 4096;
+        internal const int RecommendedResidentBudgetGib = 16;
+
         /// <summary>
         /// The guard the engine actually holds: 0 when the reserve is 0 (the
         /// guard is off), otherwise the larger of the reserve and the

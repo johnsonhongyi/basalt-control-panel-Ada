@@ -2459,7 +2459,58 @@ internal static class RuntimeChecks
                 var layout = LayoutProblems(dialog);
                 Assert(layout.Count == 0, "Advanced category layout: " + string.Join("; ", layout.ToArray()));
             }
-            Assert(inputs == 3, "Supported advanced categories show all three advanced numeric controls");
+            // The three per-category numeric controls (pool workers, slots,
+            // cache floor) plus the two the memory-optimisation page owns
+            // (RAM reserve, resident cap). The memory page is the dedicated
+            // home for the guard-advice levers, so its inputs count too.
+            Assert(inputs == 5, "Advanced categories show the numeric controls (3 per-category + 2 memory page)");
+
+            // --- The memory-optimisation page: defaults and one-click fill ---
+            int memoryIndex = (int)typeof(AdvancedTuningForm)
+                .GetField("memoryPageIndex", flags).GetValue(dialog);
+            showPage.Invoke(dialog, new object[] { memoryIndex });
+            var reserveInput = (SetupInput)typeof(AdvancedTuningForm)
+                .GetField("memoryReserveInput", flags).GetValue(dialog);
+            var capInput = (SetupInput)typeof(AdvancedTuningForm)
+                .GetField("memoryCapInput", flags).GetValue(dialog);
+            var diskSelect = (SetupSelect)typeof(AdvancedTuningForm)
+                .GetField("memoryDiskSelect", flags).GetValue(dialog);
+            var applyButton = (FlatButton)typeof(AdvancedTuningForm)
+                .GetField("memoryApplyButton", flags).GetValue(dialog);
+            // The dialog was built with ramReserveMib = -1 (unknown) and
+            // residentBudgetGib = 0, so the page opens on the advisor's
+            // defaults: reserve 2048, cap 0 (auto).
+            Assert(reserveInput.Text == "2048" && capInput.Text == "0",
+                "The memory page opens on the recommended defaults");
+            // The fixture was built with conversationCacheDiskMib = 4096,
+            // which the ladder renders as "4 GiB".
+            Assert(diskSelect.Text == "4 GiB",
+                "The disk-tier row opens on the saved tier (4096 = 4 GiB)");
+            // One-click fill: every lever lands on its recommended value.
+            applyButton.PerformClick();
+            Assert(reserveInput.Text == "2048" &&
+                capInput.Text == MemoryGuardAdvisor
+                    .RecommendedResidentBudgetGib.ToString(
+                        System.Globalization.CultureInfo.InvariantCulture) &&
+                diskSelect.Text == "4 GiB",
+                "One-click fill applies the recommended values");
+            Assert((bool)typeof(AdvancedTuningForm)
+                .GetProperty("MemoryPageTouched",
+                    System.Reflection.BindingFlags.Instance |
+                    System.Reflection.BindingFlags.Public).GetValue(dialog),
+                "The one-click fill marks the page touched");
+            // MemoryReserveValue is set on OK from the validated field; the
+            // page seeds the input from the live reserve, so the live value
+            // is what the page holds.
+            Assert((int)typeof(AdvancedTuningForm)
+                .GetField("initialReserveMib", flags).GetValue(dialog) == 2048,
+                "The page seeds from the live reserve");
+            Assert((int)typeof(AdvancedTuningForm)
+                .GetProperty("MemoryDiskTierMib",
+                    System.Reflection.BindingFlags.Instance |
+                    System.Reflection.BindingFlags.Public).GetValue(dialog) ==
+                MemoryGuardAdvisor.RecommendedDiskTierMib,
+                "The page reports the recommended disk tier");
         }
         DateTime engineTime = File.GetLastWriteTimeUtc(engine);
         File.WriteAllText(engine + ".legacy", "");
@@ -3301,6 +3352,12 @@ internal static class RuntimeChecks
             string footer = panel.FooterTextForTests;
             Assert(footer.Contains("清理内存") && footer.Contains("2048"),
                 "RAM under the guard warns in the footer: [" + footer + "]");
+            // The hint must also point at the dedicated memory-optimisation
+            // page so the user can find every guard-advice lever with a
+            // default in one place instead of hand-editing config keys.
+            Assert(footer.Contains(UiLanguage.T("内存优化", "Memory")),
+                "The guard hint points at the memory-optimisation page: [" +
+                footer + "]");
 
             setGuard.Invoke(panel, new object[]
             {
@@ -3308,6 +3365,9 @@ internal static class RuntimeChecks
             });
             Assert(!panel.FooterTextForTests.Contains("清理内存"),
                 "RAM above the guard leaves the footer alone");
+            Assert(!panel.FooterTextForTests.Contains(
+                    UiLanguage.T("内存优化", "Memory")),
+                "The recovered footer carries no stale page pointer");
 
             // No RAM reading at all (Windows telemetry can return null):
             // the hint stays quiet instead of crying wolf.

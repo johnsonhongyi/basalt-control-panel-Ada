@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.Windows.Forms;
 
 namespace BasaltLauncher
@@ -74,6 +75,12 @@ namespace BasaltLauncher
         private int pleInflightIndex;
         private int conversationRamIndex;
         private int conversationDiskIndex;
+        // Candidate set for the memory page's disk-tier row (shared with the
+        // conversation-cache page's ladder).
+        private readonly int[] memoryDiskValues;
+        // Index of the memory page among the built pages, so a failed
+        // validation can switch back to the page that caused it.
+        private int memoryPageIndex = -1;
         private OptionPopup activePopup;
         private SetupSelect adaptSelect;
         private SetupSelect residentBudgetSelect;
@@ -93,11 +100,59 @@ namespace BasaltLauncher
         public int ConversationCacheMibValue;
         public int ConversationCacheDiskMibValue;
 
+        // ---- Memory-optimisation tab ----------------------------------------
+        // The guard-advice levers collected in one place. The user's ask was
+        // a dedicated UI with sane defaults instead of hand-editing several
+        // config keys. The page holds the live reserve/cap values (seeded
+        // from the parent), a disk-tier row with the advisor's recommendation
+        // as the default, and a one-click button that fills every lever.
+        // The *Touched flags mark whether a lever was moved through this
+        // page (rather than carried in from the saved config), so the parent
+        // mirrors back exactly what the user changed here.
+        private Label memoryPageLabel;
+        private SetupInput memoryReserveInput;
+        private SetupInput memoryCapInput;
+        private SetupSelect memoryDiskSelect;
+        private int memoryDiskIndex;
+        private FlatButton memoryApplyButton;
+        private bool memoryReserveTouched;
+        private bool memoryCapTouched;
+        private bool memoryDiskTouched;
+        // Values the page starts from (the live config), so a validation
+        // message can quote the loaded figure and the disk index can be
+        // seeded from the saved tier.
+        private int initialReserveMib;
+        private int initialCapGib;
+        private readonly int initialDiskMib;
+
         // Guided preset chosen on the "引导" tab; -1 means the advanced values
         // below are authoritative. When set, the parent EngineTuningForm
         // re-applies the full goal x power preset after this dialog closes.
         public int PresetGoal = -1;
         public int PresetPower = -1;
+
+        // True once a lever on the memory-optimisation page was moved by the
+        // user (typed into a field or filled by "一键优化"). The parent reads
+        // it to mirror the page's values back onto the main tuning card.
+        public bool MemoryPageTouched
+        {
+            get { return memoryReserveTouched || memoryCapTouched || memoryDiskTouched; }
+        }
+
+        // The disk-tier value the page ended on. Only meaningful when
+        // MemoryPageTouched is true.
+        public int MemoryDiskTierMib
+        {
+            get { return memoryDiskValues != null &&
+                memoryDiskValues.Length > 0
+                    ? memoryDiskValues[Math.Max(0, Math.Min(
+                        memoryDiskValues.Length - 1, memoryDiskIndex))]
+                    : ConversationCacheDiskMibValue; }
+        }
+
+        // The live RAM reserve the page ended on (MiB). Set on OK from the
+        // validated field, so the parent never re-parses raw text.
+        public int MemoryReserveValue { get; private set; }
 
         public AdvancedTuningForm(BasaltModelInfo info, string drafter,
             int draftExperts, int mtpMaxT, int mtpWindow, bool residentExperts,
@@ -107,9 +162,16 @@ namespace BasaltLauncher
             int poolWorkers = -1, int slots = -1, int minFreeMib = -1,
             int presetGoal = -1, int presetPower = -1, int spec = 8,
             int contextLength = 0, int kvResident = -1,
-            bool kvResidentAuto = true)
+            bool kvResidentAuto = true, int ramReserveMib = -1)
         {
             this.info = info;
+            // The live RAM reserve seeds the memory-optimisation page. It is
+            // optional (the advanced dialog predates that page) and -1 means
+            // "unknown" — the page then opens on the advisor's default.
+            initialReserveMib = ramReserveMib >= 0
+                ? ramReserveMib : MemoryGuardAdvisor.DefaultRamReserveMib;
+            initialCapGib = Math.Max(0, Math.Min(1024, residentBudgetGib));
+            initialDiskMib = Math.Max(0, Math.Min(1048576, conversationCacheDiskMib));
             // Seed the guided tab from the parent's live alignment so its
             // dropdowns open on the current goal/power instead of a placeholder.
             PresetGoal = presetGoal;
@@ -221,6 +283,10 @@ namespace BasaltLauncher
                 Math.Max(0, Math.Min(1048576, conversationCacheMib)));
             conversationDiskValues = BuildIntValues(ConversationDiskBase,
                 Math.Max(0, Math.Min(1048576, conversationCacheDiskMib)));
+            // The memory page reuses the conversation-cache ladder for its
+            // disk-tier row, so it is built from the same array.
+            memoryDiskValues = conversationDiskValues;
+            memoryDiskIndex = IndexOf(memoryDiskValues, initialDiskMib);
 
             drafterIndex = Math.Max(0, IndexOf(drafterValues, drafter));
             draftExpertIndex = IndexOf(draftExpertValues,
@@ -263,10 +329,15 @@ namespace BasaltLauncher
 
             AddLabel(this, UiLanguage.T("性能调优 · 高级", "Performance · advanced"),
                 18, 8, 360, 26, 14.5F, Color.FromArgb(246, 248, 251), true);
+            // The title sits at y=8..34; the subtitle now lives BELOW the
+            // tab strip (y=90..106) because the category tabs occupy
+            // y=34..60 (two rows when there are many pages) and the page
+            // strip starts at y=94 — there is no gap left for a subtitle
+            // between them. Shortened so AutoEllipsis never fires.
             AddLabel(this,
-                UiLanguage.T("按分类调整高级参数；仅显示当前模型支持的项。",
-                    "Advanced tuning by category; only flags this model supports."),
-                20, 38, 430, 18, 7.2F, Color.FromArgb(126, 139, 153), false);
+                UiLanguage.T("按分类调整；仅显示当前模型支持的项。",
+                    "By category; only flags this model supports."),
+                20, 90, 430, 16, 6.8F, Color.FromArgb(126, 139, 153), false);
 
             // Guided presets live on the first tab so the "advanced" page also
             // exposes the adaptive 1/2/3 goals and CPU power tier, not just raw
@@ -303,6 +374,15 @@ namespace BasaltLauncher
                 AddPage(UiLanguage.T("会话缓存", "Sessions"),
                     page => BuildConversationPage(page, slotsSupported, minFreeSupported));
             }
+            // The memory-optimisation page is the dedicated home for the
+            // guard-advice levers the user asked to have in one place: the
+            // RAM reserve, the expert resident cap and the conversation
+            // disk tier, each starting from a sane recommended value. It is
+            // added for every valid model (the disk tier and the reserve are
+            // conversation-cache keys the engine always accepts); the
+            // resident cap row only shows when the model supports residency.
+            memoryPageIndex = pages.Count;
+            AddPage(UiLanguage.T("内存优化", "Memory"), BuildMemoryPage);
 
             BuildTabs();
 
@@ -353,10 +433,196 @@ namespace BasaltLauncher
                     ConversationCacheDiskMibValue =
                         conversationDiskValues[conversationDiskIndex];
                 }
+                // The memory page is authoritative for the three levers it
+                // owns: the RAM reserve, the expert resident cap and the
+                // conversation disk tier. Values the user moved here (or that
+                // "一键优化" filled in) win over the per-category pages, so
+                // one place decides what the engine runs with.
+                int reserve = initialReserveMib;
+                if (memoryReserveInput != null &&
+                    (!int.TryParse(memoryReserveInput.Text.Trim(), out reserve) ||
+                        reserve < 0 || reserve > 32768))
+                {
+                    MessageBox.Show(this,
+                        UiLanguage.T("内存预留请输入 0–32768 MiB。",
+                            "RAM reserve must be 0–32768 MiB."),
+                        Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    ShowPage(memoryPageIndex);
+                    return;
+                }
+                // The reserve is mirrored back so the parent's guard advice
+                // and the main tuning card quote the same figure; a value the
+                // user never touched here must not silently move the field.
+                MemoryReserveValue = reserve;
+                if (memoryReserveTouched)
+                {
+                    // Raising the reserve below the conversation-cache floor
+                    // changes nothing (the engine parks at the larger of the
+                    // two), so the floor is kept in step with it.
+                    ConversationMinFreeMibValue = Math.Max(0,
+                        Math.Min(reserve, ConversationMinFreeMibValue));
+                }
+                if (memoryCapTouched)
+                {
+                    int cap;
+                    if (!int.TryParse(memoryCapInput.Text.Trim(), out cap) ||
+                        cap < 0 || cap > 1024)
+                    {
+                        MessageBox.Show(this,
+                            UiLanguage.T("常驻上限请输入 0–1024 GiB。",
+                                "Resident cap must be 0–1024 GiB."),
+                            Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        ShowPage(memoryPageIndex);
+                        return;
+                    }
+                    ResidentBudgetGibValue = cap;
+                }
+                if (memoryDiskTouched)
+                {
+                    ConversationCacheDiskMibValue = MemoryDiskTierMib;
+                }
                 DialogResult = DialogResult.OK;
                 Close();
             };
             Controls.Add(save);
+        }
+
+        // ---- Memory-optimisation page --------------------------------------
+        // The guard-advice levers (RAM reserve, expert resident cap,
+        // conversation disk tier) in one place, each starting from a sane
+        // recommended value. This answers the user's request: the memory
+        // guard's suggestions used to point at config keys the user had to
+        // find by hand; now every lever the advice names has a control here
+        // with a default, plus a one-click fill that applies the whole set.
+        //
+        // Layout: the page panel is 434x150 and the form's OK/Cancel row sits
+        // at y=272, so everything must fit inside 150px. Three 36px rows
+        // (RowTop-style pitch) plus a 24px hint line and a 26px button do
+        // that. The resident-cap row is disabled (not hidden) for models
+        // without the residency family, so the layout stays stable.
+        private void BuildMemoryPage(Panel page)
+        {
+            memoryPageLabel = AddLabel(page,
+                UiLanguage.T("内存吃紧时的全部杠杆集中于此；保存后下次启动生效。",
+                    "Every lever for a RAM squeeze in one place; applied on the next start."),
+                0, 0, 434, 18, 7.2F, Color.FromArgb(126, 139, 153), false);
+
+            AddLabel(page, UiLanguage.T("内存预留 (MiB)", "RAM reserve (MiB)"),
+                0, 26, 148, 18, 8.8F, Color.FromArgb(226, 233, 241), true);
+            memoryReserveInput = new SetupInput
+            {
+                Location = new Point(150, 24),
+                Size = new Size(154, 28),
+                Text = initialReserveMib.ToString(CultureInfo.InvariantCulture),
+                AccessibleName = UiLanguage.T("内存预留", "RAM reserve")
+            };
+            memoryReserveInput.TextChanged += delegate { memoryReserveTouched = true; };
+            page.Controls.Add(memoryReserveInput);
+            AddLabel(page,
+                UiLanguage.T("软底线，可临时借用", "Soft floor, borrowable"),
+                312, 24, 122, 28, 6.7F, Color.FromArgb(106, 119, 133), false);
+
+            AddLabel(page, UiLanguage.T("常驻上限 (GiB)", "Resident cap (GiB)"),
+                0, 62, 148, 18, 8.8F, Color.FromArgb(226, 233, 241), true);
+            memoryCapInput = new SetupInput
+            {
+                Location = new Point(150, 60),
+                Size = new Size(154, 28),
+                Text = initialCapGib.ToString(CultureInfo.InvariantCulture),
+                AccessibleName = UiLanguage.T("常驻上限", "Resident cap")
+            };
+            memoryCapInput.TextChanged += delegate { memoryCapTouched = true; };
+            // The cap only exists for models that carry the resident/mmap
+            // family; a dense model shows the row disabled with the reason.
+            memoryCapInput.Enabled = supportsExpertCache;
+            page.Controls.Add(memoryCapInput);
+            AddLabel(page, supportsExpertCache
+                    ? UiLanguage.T("0 = 自动；推荐 " +
+                        MemoryGuardAdvisor.RecommendedResidentBudgetGib,
+                        "0 = auto; recommended " +
+                        MemoryGuardAdvisor.RecommendedResidentBudgetGib)
+                    : UiLanguage.T("该模型不支持常驻", "Not supported by this model"),
+                312, 60, 122, 28, 6.7F, Color.FromArgb(106, 119, 133), false);
+
+            AddLabel(page, UiLanguage.T("会话磁盘层", "Conversation disk tier"),
+                0, 98, 148, 18, 8.8F, Color.FromArgb(226, 233, 241), true);
+            memoryDiskSelect = new SetupSelect
+            {
+                Location = new Point(150, 96),
+                Size = new Size(154, 28),
+                Font = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Regular,
+                    GraphicsUnit.Point),
+                Text = ConversationDiskLabels(memoryDiskValues)[memoryDiskIndex],
+                Cursor = supportsConversationCache ? Cursors.Hand : Cursors.Default,
+                Enabled = supportsConversationCache
+            };
+            memoryDiskSelect.MouseUp += delegate(object sender, MouseEventArgs args)
+            {
+                if (args.Button != MouseButtons.Left || !memoryDiskSelect.Enabled)
+                {
+                    return;
+                }
+                ShowChoice(memoryDiskSelect, ConversationDiskLabels(memoryDiskValues),
+                    memoryDiskIndex, delegate(int index)
+                    {
+                        memoryDiskIndex = index;
+                        memoryDiskTouched = true;
+                        memoryDiskSelect.Text =
+                            ConversationDiskLabels(memoryDiskValues)[index];
+                    }, null);
+            };
+            page.Controls.Add(memoryDiskSelect);
+            AddLabel(page, UiLanguage.T("推荐 " +
+                    MemoryGuardAdvisor.RecommendedDiskTierMib + "+ MiB",
+                    "Recommended " +
+                    MemoryGuardAdvisor.RecommendedDiskTierMib + "+ MiB"),
+                312, 96, 122, 28, 6.7F, Color.FromArgb(106, 119, 133), false);
+
+            // The one-click button sits on the same baseline as the last row,
+            // right-aligned, leaving the page inside the 150px box.
+            memoryApplyButton = MakeButton(
+                UiLanguage.T("一键优化（推荐值）", "Optimise (recommended)"),
+                266, 126, 168, 24, true);
+            memoryApplyButton.ShowFocusCue = false;
+            memoryApplyButton.Font = new Font("Microsoft YaHei UI", 7.6F,
+                FontStyle.Bold, GraphicsUnit.Point);
+            memoryApplyButton.Click += delegate { ApplyMemoryRecommendations(); };
+            page.Controls.Add(memoryApplyButton);
+        }
+
+        /// <summary>
+        /// Fills every lever the memory guard advises with its recommended
+        /// value: the disk tier at 4096 MiB, the resident cap at 16 GiB and
+        /// the reserve at the engine default 2048 MiB. The user can still
+        /// edit any field afterwards; the values are only a starting point.
+        /// </summary>
+        private void ApplyMemoryRecommendations()
+        {
+            memoryReserveInput.Text = MemoryGuardAdvisor.DefaultRamReserveMib
+                .ToString(CultureInfo.InvariantCulture);
+            memoryReserveTouched = true;
+            if (memoryCapInput != null && memoryCapInput.Enabled)
+            {
+                memoryCapInput.Text = MemoryGuardAdvisor
+                    .RecommendedResidentBudgetGib.ToString(CultureInfo.InvariantCulture);
+                memoryCapTouched = true;
+            }
+            if (memoryDiskSelect != null && memoryDiskSelect.Enabled)
+            {
+                int recommended = IndexOf(memoryDiskValues,
+                    MemoryGuardAdvisor.RecommendedDiskTierMib);
+                memoryDiskIndex = recommended;
+                memoryDiskTouched = true;
+                memoryDiskSelect.Text = ConversationDiskLabels(memoryDiskValues)[recommended];
+            }
+            if (memoryPageLabel != null)
+            {
+                memoryPageLabel.Text = UiLanguage.T(
+                    "已填入推荐值：磁盘层 4096 MiB、常驻上限 16 GiB、预留 2048 MiB。仍可手动修改。",
+                    "Recommended values filled: disk tier 4096 MiB, resident cap 16 GiB, "
+                    + "reserve 2048 MiB. Edit any field to refine.");
+                memoryPageLabel.ForeColor = Color.FromArgb(78, 211, 154);
+            }
         }
 
         private void AddPage(string title, Action<Panel> build)
@@ -385,14 +651,27 @@ namespace BasaltLauncher
                 return;
             }
 
+            // Two rows of tabs. The window is 470px wide and the page strip
+            // starts at x=18, so one row of 4 tabs already measures 51px of
+            // text against a 46px cell and every CJK label clipped; 5 or 6
+            // categories cannot fit in one row at all. Two rows of at most
+            // three keep every label inside its cell (3 per row -> 137px
+            // cells, ~51px of text) and stay above the page strip at y=94.
+            const int firstRowTop = 34;
+            const int secondRowTop = 62;
+            int perRow = pages.Count <= 3 ? pages.Count : (pages.Count + 1) / 2;
             int gap = 6;
-            int width = (434 - gap * (pages.Count - 1)) / pages.Count;
             for (int i = 0; i < pages.Count; i++)
             {
+                int row = i / perRow;
+                int column = i % perRow;
+                int countInRow = row == 0 ? perRow : pages.Count - perRow;
+                int rowTop = row == 0 ? firstRowTop : secondRowTop;
+                int width = (434 - gap * (countInRow - 1)) / countInRow;
                 int page = i;
                 var tab = new FlatButton();
                 tab.Text = tabTitles[i];
-                tab.Location = new Point(18 + i * (width + gap), 62);
+                tab.Location = new Point(18 + column * (width + gap), rowTop);
                 tab.Size = new Size(width, 26);
                 tab.Font = new Font("Microsoft YaHei UI", 7.8F,
                     FontStyle.Regular, GraphicsUnit.Point);

@@ -1670,15 +1670,25 @@ namespace BasaltLauncher
             }
             memoryGuardBelowLast = true;
             int critical = MemoryGuardAdvisor.CriticalFloor(guard);
+            // The hint always points at the dedicated memory-optimisation
+            // page (性能调优 › 高级 › 内存优化) alongside the one-click lever,
+            // so a user who is squeezing RAM can find every guard-advice
+            // control with a default in one place instead of hunting config
+            // keys. The trim button frees RAM immediately; the page is where
+            // the underlying levers (reserve, resident cap, disk tier) live.
+            string where = UiLanguage.T("（内存优化页可一次调好）",
+                " (the Memory page tunes them all)");
             string message = freeMib < critical
                 ? UiLanguage.T("内存紧张：" + freeMib + " MiB 可用，低于硬底线 " + critical +
-                    " MiB，请求可能被停。点「清理内存」先腾 RAM。",
+                    " MiB，请求可能被停。点「清理内存」先腾 RAM" + where + "。",
                     "RAM tight: " + freeMib + " MiB free, under the " + critical +
-                    " MiB hard floor; requests may stop. Hit “Clean memory” first.")
+                    " MiB hard floor; requests may stop. Hit “Clean memory” first" +
+                    where + ".")
                 : UiLanguage.T("内存低于预留：" + freeMib + " MiB 可用 < 预留 " + guard +
-                    " MiB。引擎会先移会话到磁盘；点「清理内存」可立即腾出。",
+                    " MiB。引擎会先移会话到磁盘；点「清理内存」可立即腾出" + where + "。",
                     "RAM under the reserve: " + freeMib + " MiB free < " + guard +
-                    " MiB. The engine parks conversations to disk; hit “Clean memory” to free it now.");
+                    " MiB. The engine parks conversations to disk; hit “Clean memory”" +
+                    " to free it now" + where + ".");
             footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
             footerLabel.Text = message;
         }

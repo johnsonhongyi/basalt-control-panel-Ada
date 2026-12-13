@@ -3977,7 +3977,7 @@ namespace BasaltLauncher
                     EngineCapabilities.SupportsDmtp(root), root,
                 poolWorkers, conversationSlots, conversationMinFreeMib,
                 goal, power, liveSpec, liveContext, liveKvResident,
-                residentIndex == 0))
+                residentIndex == 0, LastRamReserveMib))
             {
                 if (dialog.ShowDialog(this) == DialogResult.OK)
                 {
@@ -3995,6 +3995,17 @@ namespace BasaltLauncher
                     poolWorkers = dialog.PoolWorkersValue;
                     conversationSlots = dialog.ConversationSlotsValue;
                     conversationMinFreeMib = dialog.ConversationMinFreeMibValue;
+                    // The memory-optimisation tab owns the RAM reserve and
+                    // the conversation disk tier: mirror both onto the main
+                    // card (the reserve input and the guard advice read it)
+                    // so the two dialogs never disagree about what runs.
+                    if (dialog.MemoryPageTouched)
+                    {
+                        ramInput.Text = dialog.MemoryReserveValue
+                            .ToString(CultureInfo.InvariantCulture);
+                        LastRamReserveMib = dialog.MemoryReserveValue;
+                        conversationCacheDiskMib = dialog.MemoryDiskTierMib;
+                    }
                     // The advanced dialog carries the conversation-cache floor
                     // and disk tier that the guard advice is built from; the
                     // labels under the reserve must not keep quoting the old
