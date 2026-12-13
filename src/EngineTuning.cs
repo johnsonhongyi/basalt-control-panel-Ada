@@ -3977,7 +3977,15 @@ namespace BasaltLauncher
                     EngineCapabilities.SupportsDmtp(root), root,
                 poolWorkers, conversationSlots, conversationMinFreeMib,
                 goal, power, liveSpec, liveContext, liveKvResident,
-                residentIndex == 0, LastRamReserveMib))
+                residentIndex == 0,
+                // -1 means "the live reserve is unknown". Passing it through
+                // would make the memory page seed its reserve field from the
+                // advisor default while its reference column still quoted the
+                // unknown state ("0 = 关闭守卫"), so the two disagree. Resolve
+                // it to the default the page itself opens on.
+                LastRamReserveMib >= 0
+                    ? LastRamReserveMib
+                    : MemoryGuardAdvisor.DefaultRamReserveMib))
             {
                 if (dialog.ShowDialog(this) == DialogResult.OK)
                 {

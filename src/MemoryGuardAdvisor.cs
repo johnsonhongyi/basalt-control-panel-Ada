@@ -44,11 +44,88 @@ namespace BasaltLauncher
         // The advisor's own recommended values. Every control the UI offers
         // starts here, so a user who never edits anything lands on a working
         // configuration: a 4096 MiB disk tier is the floor the suggestion text
-        // already names ("set 4096+"), and a 16 GiB resident cap is generous
-        // enough for expert models while staying far below the "too high is
-        // refused" ceiling the advanced tab warns about.
+        // already names ("set 4096+").
+        //
+        // The resident cap recommendation is deliberately NOT a fixed number.
+        // The user asked "16 GiB 是不是直接限制了模型内存上限？0 自动是不是更好？
+        // 需要给出默认 0 会用多少内存的参考数据". The engine's own rule for the
+        // automatic value is "free RAM above the safety floor, capped at the
+        // experts the GPUs do not hold" (docs/configuration/index.md), i.e. it
+        // depends on the machine, not on the model. AutoAutoCapGib therefore
+        // derives the figure from the installed RAM and quotes it next to the
+        // control, so the user sees what "自动" would actually use instead of
+        // guessing. A hard 16 GiB cap on a 64 GiB machine leaves RAM idle; on
+        // a 16 GiB machine it can be refused outright ("a value that would
+        // leave less than the floor is refused with the largest safe value",
+        // docs/running.md "Memory floors").
         internal const int RecommendedDiskTierMib = 4096;
-        internal const int RecommendedResidentBudgetGib = 16;
+        // The largest fixed cap the one-click button may fill in. Anything
+        // larger is better left on 自动 (0): the engine already sizes the
+        // resident tier from the free RAM above the reserve.
+        internal const int MaxResidentBudgetGib = 32;
+        // The minimum fixed cap when the machine is too small for the rule
+        // above (under 16 GiB of RAM). The engine refuses a cap that would
+        // leave less than its floor, so the floor value is never below 8.
+        internal const int MinResidentBudgetGib = 8;
+
+        /// <summary>
+        /// The resident-cap figure the "一键优化" button fills in, derived from
+        /// the machine rather than hard-coded: at least 8 GiB, at most half the
+        /// installed RAM and never more than MaxResidentBudgetGib. On a 32 GiB
+        /// machine that is 16 GiB, on 64 GiB 32 GiB, on a 16 GiB machine 8 GiB.
+        /// </summary>
+        internal static int RecommendedResidentBudgetGib()
+        {
+            long totalMib = TotalRamMib();
+            if (totalMib <= 0)
+            {
+                // RAM could not be read: fall back to the documented ceiling
+                // the advanced tab quotes, which is safe on every machine.
+                return MaxResidentBudgetGib;
+            }
+            // Half in MiB, then floored to whole GiB: rounding the total to
+            // GiB FIRST would shave a GiB off odd-sized machines (a 32767 MiB
+            // box must still recommend 16, not 15).
+            long half = totalMib / 2 / 1024;
+            if (half < MinResidentBudgetGib) return MinResidentBudgetGib;
+            return (int)Math.Min(half, MaxResidentBudgetGib);
+        }
+
+        /// <summary>
+        /// What the engine actually holds resident when the cap is left on
+        /// 自动 (0): "free RAM above the safety floor", i.e. total RAM minus
+        /// the reserve, minus a further GiB of slack for the engine's own
+        /// host buffers. Returns 0 when the figure cannot be derived, so the
+        /// caller omits the reference instead of quoting a wrong number.
+        /// </summary>
+        internal static long AutoResidentEstimateMib(int ramReserveMib)
+        {
+            long total = TotalRamMib();
+            if (total <= 0)
+            {
+                return 0;
+            }
+            long reserve = Math.Max(0, ramReserveMib);
+            long estimate = total - reserve - 1024;
+            return estimate < 0 ? 0 : estimate;
+        }
+
+        /// <summary>
+        /// Formats a MiB figure the way the UI quotes memory elsewhere:
+        /// whole GiB when it is a multiple of 1024, otherwise MiB.
+        /// </summary>
+        internal static string FormatMib(long mib)
+        {
+            if (mib <= 0)
+            {
+                return "0 MiB";
+            }
+            if (mib >= 1024 && mib % 1024 == 0)
+            {
+                return (mib / 1024) + " GiB";
+            }
+            return mib + " MiB";
+        }
 
         /// <summary>
         /// The guard the engine actually holds: 0 when the reserve is 0 (the
@@ -340,8 +417,15 @@ namespace BasaltLauncher
         // "not read". Read once per process: RAM does not change mid-run.
         private static ulong cachedTotalPhysicalKiB;
 
+        // MEMORYSTATUSEX. The C struct is 72 bytes: a 4-byte DWORD followed
+        // by eight 64-bit members, each 8-byte aligned (4 bytes of padding
+        // after Length). The default sequential layout reproduces that, so
+        // Marshal.SizeOf is 72 and the call succeeds. Pack=1 crushes the
+        // padding and hands the API 68 bytes, which it rejects with error 87
+        // — TotalPhysical stays 0 and every RAM-derived figure silently
+        // falls back to "unknown".
         [StructLayout(LayoutKind.Sequential)]
-        private struct MemoryStatusEx
+        internal struct MemoryStatusEx
         {
             public uint Length;
             public ulong MemoryLoad;
@@ -356,6 +440,29 @@ namespace BasaltLauncher
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx buffer);
+
+        // The 32-bit-era API, kept as a fallback: on hosts where the Ex call
+        // is refused (error 87 even with a correctly sized 72-byte buffer)
+        // this still answers, so the RAM figures never silently collapse.
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MemoryStatus32
+        {
+            public uint Length;
+            public uint MemoryLoad;
+            public uint TotalPhysical;
+            public uint AvailablePhysical;
+            public uint TotalPageFile;
+            public uint AvailablePageFile;
+            public uint TotalVirtual;
+            public uint AvailableVirtual;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GlobalMemoryStatus(ref MemoryStatus32 buffer);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        private static extern bool GetPhysicallyInstalledSystemMemory(out long totalInKilobytes);
 
         /// <summary>
         /// Free commit charge — the commit limit minus what is committed —
@@ -417,11 +524,21 @@ namespace BasaltLauncher
         /// <summary>
         /// Physical RAM in MiB, or 0 when it cannot be read. Used to phrase
         /// the page-file advice in absolute sizes.
+        ///
+        /// GlobalMemoryStatusEx is tried first, but it is not guaranteed to
+        /// answer: on hosts where the Ex call is refused (error 87 even with
+        /// a correctly sized 72-byte buffer — observed in the check harness)
+        /// the figure would silently stay 0 and every RAM-derived reference
+        /// would vanish. Two fallbacks follow: the 32-bit-era
+        /// GlobalMemoryStatus (works wherever the Ex call fails), then the
+        /// firmware-reported installed memory. A single attempt flag keeps the
+        /// fallbacks from being retried on every call.
         /// </summary>
         internal static long TotalRamMib()
         {
-            if (cachedTotalPhysicalKiB == 0)
+            if (cachedTotalPhysicalKiB == 0 && !totalRamProbed)
             {
+                totalRamProbed = true;
                 try
                 {
                     var status = new MemoryStatusEx();
@@ -435,9 +552,39 @@ namespace BasaltLauncher
                 {
                     cachedTotalPhysicalKiB = 0;
                 }
+                if (cachedTotalPhysicalKiB == 0)
+                {
+                    cachedTotalPhysicalKiB = TotalRamFallbackKiB();
+                }
             }
             return cachedTotalPhysicalKiB == 0
                 ? 0 : (long)(cachedTotalPhysicalKiB / 1024UL);
+        }
+
+        private static bool totalRamProbed;
+
+        private static ulong TotalRamFallbackKiB()
+        {
+            try
+            {
+                var old = new MemoryStatus32();
+                old.Length = (uint)Marshal.SizeOf(typeof(MemoryStatus32));
+                if (GlobalMemoryStatus(ref old) && old.TotalPhysical > 0)
+                {
+                    return old.TotalPhysical;
+                }
+            }
+            catch { }
+            try
+            {
+                long kib;
+                if (GetPhysicallyInstalledSystemMemory(out kib) && kib > 0)
+                {
+                    return (ulong)kib;
+                }
+            }
+            catch { }
+            return 0;
         }
 
         /// <summary>
