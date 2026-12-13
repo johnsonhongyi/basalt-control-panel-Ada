@@ -2594,14 +2594,35 @@ internal static class RuntimeChecks
             1048576);
         Assert(specTip.Length > 0,
             "A default MTP setup still earns a tip");
-        Assert(DraftingAdvisor.SpecTip("dflash2", 0, 32768, 8, -1, true,
-            1048576).Length == 0,
-            "A sensible DFlash2 default earns no nagging tip");
-        Assert(DraftingAdvisor.MtpWindowDetail(65536, 1048576, 20480, false)
-            .Contains("20K"),
+        // The "spec off" nag must only fire for an explicit 0/1, never for
+        // "follow the engine" (-1) or the engine's resolved default.
+        Assert(DraftingAdvisor.SpecTip("", 0, 32768, 0, 20480, false,
+            262144).Contains(UiLanguage.T("spec 未开启", "Spec is off")),
+            "An explicit spec=0 still earns the off nag");
+        Assert(!DraftingAdvisor.SpecTip("", 0, 32768, 8, 20480, false,
+            262144).Contains(UiLanguage.T("spec 未开启", "Spec is off")),
+            "A resolved engine default is never reported as spec off");
+        // DFlash2 is the faster single-card drafter: the page must say so
+        // and explain that the MTP window only applies to MTP.
+        string dflashTip = DraftingAdvisor.SpecTip("dflash2", 0, 32768, 8,
+            20480, false, 262144);
+        Assert(dflashTip.Contains(UiLanguage.T("DFlash2 已是最快草稿",
+            "DFlash2 is already the fastest drafter")),
+            "A DFlash2 setup earns the fastest-drafter tip");
+        Assert(DraftingAdvisor.MtpWindowDetail(65536, 1048576, 20480, false,
+            false).Contains("20K"),
             "The MTP window hint cites the live KV residency");
+        Assert(DraftingAdvisor.MtpWindowDetail(32768, 1048576, 20480, false,
+            true).Contains(UiLanguage.T("仅 MTP 草稿时生效",
+            "Applies to MTP drafting only")),
+            "Under DFlash2 the window row says it is inert");
         Assert(DraftingAdvisor.MtpMaxTDetail(0, 8).Contains("8"),
             "The draft cap hint cites the live spec");
+        // "Follow the engine" resolves to the engine's own default window.
+        Assert(BasaltModelInspector.EffectiveSpec(info, -1) == 8,
+            "Follow-engine resolves to the qwen4exp default spec 8");
+        Assert(BasaltModelInspector.EffectiveSpec(info, 12) == 12,
+            "An explicit spec is quoted as-is");
 
         // Open the dialog the way the tuning form does, with the live spec
         // and KV residency wired in.
@@ -2641,19 +2662,21 @@ internal static class RuntimeChecks
             var refresh = typeof(AdvancedTuningForm).GetMethod("UpdateSpecRows",
                 flags);
             Assert(refresh != null, "Spec guidance refresh hook exists");
-            string before = FindLabel(panel,
-                UiLanguage.T("单卡更快；结构化输出约 2 倍",
-                    "Faster on 1 card; ~2x structured output"));
+            string before = tipLabel.Text;
             string[] values = (string[])typeof(AdvancedTuningForm).GetField(
                 "drafterValues", flags).GetValue(dialog);
             typeof(AdvancedTuningForm).GetField("drafterIndex", flags)
                 .SetValue(dialog, Array.IndexOf(values, "dflash2"));
             refresh.Invoke(dialog, new object[] { tipLabel });
-            string after = FindLabel(panel,
-                UiLanguage.T("单卡更快；结构化输出约 2 倍",
-                    "Faster on 1 card; ~2x structured output"));
-            Assert(before != after || after != null,
-                "Drafter subtitle follows the current selection");
+            Assert(tipLabel.Text != before &&
+                tipLabel.Text.Contains(UiLanguage.T("DFlash2 已是最快草稿",
+                    "DFlash2 is already the fastest drafter")),
+                "Switching to DFlash2 rewrites the tip with the new advice");
+            Assert(FindLabel(panel,
+                UiLanguage.T("仅 MTP 草稿时生效；DFlash2 下不生效",
+                    "Applies to MTP drafting only; inert under DFlash2")) !=
+                null,
+                "The window row explains it is inert under DFlash2");
 
             // The whole dialog stays within its layout budget on every page.
             for (int i = 0; i < pages.Count; i++)

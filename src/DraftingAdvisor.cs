@@ -33,8 +33,8 @@ namespace BasaltLauncher
                     return UiLanguage.T("DMTP 包装；单卡可试 DFlash2",
                         "DMTP wrapper; try DFlash2 on 1 card");
                 default:
-                    return UiLanguage.T("引擎自动：单卡 MTP，多卡 DFlash2",
-                        "Engine auto: MTP on 1 card, DFlash2 on many");
+                    return UiLanguage.T("引擎自动：单卡 DFlash2，多卡 MTP",
+                        "Engine auto: DFlash2 on 1 card, MTP on many");
             }
         }
 
@@ -42,8 +42,8 @@ namespace BasaltLauncher
             bool hasDmtp, string current)
         {
             var details = new List<string>();
-            details.Add(UiLanguage.T("单卡 MTP，多卡 DFlash2；自动切换",
-                "MTP on 1 card, DFlash2 on many; switches itself"));
+            details.Add(UiLanguage.T("单卡 DFlash2，多卡 MTP；引擎自动选择",
+                "DFlash2 on 1 card, MTP on many; the engine decides"));
             if (hasDflash2)
             {
                 details.Add(string.Equals(Normalize(current), "dflash2",
@@ -109,8 +109,15 @@ namespace BasaltLauncher
         }
 
         public static string MtpWindowDetail(int window, int context, int kvResident,
-            bool kvResidentAuto)
+            bool kvResidentAuto, bool dflashChosen)
         {
+            // With DFlash2 drafting, the MTP attention window is inert: it
+            // only limits how far back the MTP drafter attends.
+            if (dflashChosen)
+            {
+                return UiLanguage.T("仅 MTP 草稿时生效；DFlash2 下不生效",
+                    "Applies to MTP drafting only; inert under DFlash2");
+            }
             if (window <= 0)
             {
                 return kvResident > 0
@@ -120,7 +127,7 @@ namespace BasaltLauncher
                     : "0 = " + UiLanguage.T("全部（最省草稿显存）",
                         "all (cheapest draft memory)");
             }
-            if (kvResidentAuto && kvResident > 0 && window <= kvResident)
+            if (kvResident > 0 && window <= kvResident)
             {
                 return string.Format(CultureInfo.InvariantCulture,
                     "窗口 {0} ≤ 驻留 {1}；草稿 KV 可驻留",
@@ -227,6 +234,8 @@ namespace BasaltLauncher
         {
             bool mtpChosen = string.Equals(Normalize(drafter), "mtp",
                 StringComparison.Ordinal);
+            bool dflashChosen = string.Equals(Normalize(drafter), "dflash2",
+                StringComparison.Ordinal);
             // A plain MTP drafter on 1 card is the slow default; the tip
             // always names the concrete alternative (structured output
             // roughly doubles), so the page never stays silent on a setup
@@ -238,12 +247,22 @@ namespace BasaltLauncher
                     "MTP is the slower pick on 1 card; DFlash2 roughly " +
                     "doubles structured output");
             }
-            if (mtpChosen && mtpMaxT <= 0 && mtpWindow <= 0)
+            // Spec is genuinely off (explicit 0/1): the MTP knobs below are
+            // inert until drafting is switched back on.
+            if (spec <= 0 && (mtpMaxT > 0 || mtpWindow > 0))
+            {
+                return UiLanguage.T("spec 未开启；先开启投机解码再调草稿参数",
+                    "Spec is off; enable speculative decoding first");
+            }
+            // DFlash2 is the faster single-card drafter. The MTP attention
+            // window only applies while MTP drafts, so at 32K (the engine
+            // default) or any larger window there is nothing to gain.
+            if (dflashChosen && spec > 0 && mtpWindow >= 32768)
             {
                 return UiLanguage.T(
-                    "MTP 默认组合；单卡可试 DFlash2（结构化输出约 2 倍）",
-                    "MTP default combo; try DFlash2 on 1 card " +
-                    "(~2x structured output)");
+                    "DFlash2 已是最快草稿；MTP 窗口 32K 为默认，仅切回 MTP 时生效",
+                    "DFlash2 is already the fastest drafter; the 32K MTP " +
+                    "window is the default and only applies to MTP");
             }
             if (mtpChosen && kvResident > 0 && mtpWindow > 0 &&
                 mtpWindow > kvResident)
@@ -257,11 +276,6 @@ namespace BasaltLauncher
                 return string.Format(CultureInfo.InvariantCulture,
                     "草稿上限 {0} 高于 spec={1}；验证开销增大",
                     mtpMaxT, spec);
-            }
-            if (spec <= 0 && (mtpMaxT > 0 || mtpWindow > 0))
-            {
-                return UiLanguage.T("spec 未开启；先开启投机解码再调草稿参数",
-                    "Spec is off; enable speculative decoding first");
             }
             return string.Empty;
         }

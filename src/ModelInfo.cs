@@ -533,6 +533,17 @@ namespace BasaltLauncher
             }
         }
 
+        // The verification window the engine actually uses for this model.
+        // Spec < 0 means "follow the engine": the config carries no explicit
+        // spec key, so the engine's own default decides. Guidance must quote
+        // this number, never treat -1 as "off" (0/1 = off).
+        internal static int EffectiveSpec(BasaltModelInfo info, int spec)
+        {
+            if (spec >= 0) return spec;
+            return info != null && info.Valid && info.HasDrafter
+                ? DefaultSpec(info) : 0;
+        }
+
         internal static int DefaultSuffix(BasaltModelInfo info)
         {
             if (info == null || !info.Valid || !info.HasDrafter) return 0;

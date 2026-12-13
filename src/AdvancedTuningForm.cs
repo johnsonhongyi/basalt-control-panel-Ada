@@ -116,8 +116,10 @@ namespace BasaltLauncher
             PresetPower = presetPower;
             // Speculative decoding guidance reads the live verification
             // window, the model's context ceiling and the KV-residency state
-            // so the tips reflect reality, not a hard-coded default.
-            this.spec = spec;
+            // so the tips reflect reality, not a hard-coded default. Spec -1
+            // means "follow the engine": resolve it to the engine's own
+            // default so the advice never claims spec is off.
+            this.spec = BasaltModelInspector.EffectiveSpec(info, spec);
             this.kvResident = kvResident > 0 ? kvResident : -1;
             this.kvResidentAuto = kvResidentAuto;
             PoolWorkersValue = poolWorkers;
@@ -572,11 +574,10 @@ namespace BasaltLauncher
                 mtpWindowDetailLabel.Text = DraftingAdvisor.MtpWindowDetail(
                     mtpWindowValues[Math.Max(0, Math.Min(
                         mtpWindowValues.Length - 1, mtpWindowIndex))],
-                    ContextTokens(), kvResident, kvResidentAuto);
+                    ContextTokens(), kvResident, kvResidentAuto,
+                    CurrentDrafter() == "dflash2");
             }
-            string advice = DraftingAdvisor.SpecTip(
-                drafterValues[Math.Max(0, Math.Min(drafterValues.Length - 1,
-                    drafterIndex))],
+            string advice = DraftingAdvisor.SpecTip(CurrentDrafter(),
                 mtpMaxTValues[Math.Max(0, Math.Min(
                     mtpMaxTValues.Length - 1, mtpMaxTIndex))],
                 mtpWindowValues[Math.Max(0, Math.Min(
@@ -592,6 +593,13 @@ namespace BasaltLauncher
         {
             return info != null && info.Valid
                 ? (int)Math.Min(int.MaxValue, info.ContextLength) : 0;
+        }
+
+        private string CurrentDrafter()
+        {
+            return drafterValues == null || drafterValues.Length == 0 ? ""
+                : drafterValues[Math.Max(0, Math.Min(
+                    drafterValues.Length - 1, drafterIndex))];
         }
 
         private void BuildExpertPage(Panel page)
