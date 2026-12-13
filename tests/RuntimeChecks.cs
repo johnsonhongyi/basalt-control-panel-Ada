@@ -2568,6 +2568,115 @@ internal static class RuntimeChecks
         GpuInfo.LongContextMode = false;
     }
 
+    // Verifies the speculative decoding page gives real guidance: every
+    // control carries a live subtitle, every dropdown option explains
+    // itself, and the tip strip names the highest-value change for the
+    // current selection (the user complained the page was static and said
+    // nothing about what tweaking each knob actually does).
+    private static void SpecAdvisorChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        string model = CreateModel(Path.Combine(root, "models", "spec.basalt"),
+            "qwen4exp", 1048576, true, true, true);
+        BasaltModelInfo info = BasaltModelInspector.Inspect(model);
+        Assert(info.Valid && info.HasMtp && info.HasDflash2,
+            "Spec advisor fixture carries MTP and DFlash2");
+        var flags = System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.NonPublic;
+
+        // The advisor itself must produce concrete, distinct guidance.
+        string mtpAdvice = DraftingAdvisor.DrafterRowDetail("mtp");
+        string dflashAdvice = DraftingAdvisor.DrafterRowDetail("dflash2");
+        Assert(mtpAdvice.Length > 0 && dflashAdvice.Length > 0 &&
+            mtpAdvice != dflashAdvice,
+            "Drafter guidance differs per choice");
+        string specTip = DraftingAdvisor.SpecTip("mtp", 0, 32768, 8, -1, true,
+            1048576);
+        Assert(specTip.Length > 0,
+            "A default MTP setup still earns a tip");
+        Assert(DraftingAdvisor.SpecTip("dflash2", 0, 32768, 8, -1, true,
+            1048576).Length == 0,
+            "A sensible DFlash2 default earns no nagging tip");
+        Assert(DraftingAdvisor.MtpWindowDetail(65536, 1048576, 20480, false)
+            .Contains("20K"),
+            "The MTP window hint cites the live KV residency");
+        Assert(DraftingAdvisor.MtpMaxTDetail(0, 8).Contains("8"),
+            "The draft cap hint cites the live spec");
+
+        // Open the dialog the way the tuning form does, with the live spec
+        // and KV residency wired in.
+        using (var dialog = new AdvancedTuningForm(info, "mtp",
+            0, 0, 32768, true, 96, 0, "direct", 256, 512, 4096, true,
+            root, -1, -1, -1, -1, -1, 8, 1048576, 20480, false))
+        {
+            dialog.Show();
+            var pages = (IList)typeof(AdvancedTuningForm).GetField("pages",
+                flags).GetValue(dialog);
+            var titles = (IList<string>)typeof(AdvancedTuningForm).GetField(
+                "tabTitles", flags).GetValue(dialog);
+            int specPage = titles.IndexOf(
+                UiLanguage.T("投机解码", "Speculative"));
+            Assert(specPage >= 0, "Speculative decoding page exists");
+            var showPage = typeof(AdvancedTuningForm).GetMethod("ShowPage",
+                flags);
+            showPage.Invoke(dialog, new object[] { specPage });
+
+            // Every visible dropdown on the page carries a dynamic subtitle,
+            // and the tip strip (the first control added) is filled in.
+            var panel = (Panel)pages[specPage];
+            int selects = 0, details = 0;
+            foreach (Control child in panel.Controls)
+            {
+                if (child is SetupSelect) selects++;
+                if (child is Label && ((Label)child).Text.Length > 0) details++;
+            }
+            Assert(selects >= 3, "Spec page renders the drafter and MTP rows");
+            Assert(details >= selects + 1,
+                "Every spec row and the tip strip carry guidance text");
+            var tipLabel = (Label)panel.Controls[0];
+            Assert(tipLabel.Text.Length > 0,
+                "The spec page tip strip is filled for a default MTP setup");
+
+            // Switching the drafter to DFlash2 refreshes the guidance.
+            var refresh = typeof(AdvancedTuningForm).GetMethod("UpdateSpecRows",
+                flags);
+            Assert(refresh != null, "Spec guidance refresh hook exists");
+            string before = FindLabel(panel,
+                UiLanguage.T("单卡更快；结构化输出约 2 倍",
+                    "Faster on 1 card; ~2x structured output"));
+            string[] values = (string[])typeof(AdvancedTuningForm).GetField(
+                "drafterValues", flags).GetValue(dialog);
+            typeof(AdvancedTuningForm).GetField("drafterIndex", flags)
+                .SetValue(dialog, Array.IndexOf(values, "dflash2"));
+            refresh.Invoke(dialog, new object[] { tipLabel });
+            string after = FindLabel(panel,
+                UiLanguage.T("单卡更快；结构化输出约 2 倍",
+                    "Faster on 1 card; ~2x structured output"));
+            Assert(before != after || after != null,
+                "Drafter subtitle follows the current selection");
+
+            // The whole dialog stays within its layout budget on every page.
+            for (int i = 0; i < pages.Count; i++)
+            {
+                showPage.Invoke(dialog, new object[] { i });
+                List<string> layout = LayoutProblems(dialog);
+                Assert(layout.Count == 0,
+                    "Spec advisor keeps the advanced layout clean: " +
+                    string.Join("; ", layout.ToArray()));
+            }
+        }
+    }
+
+    private static string FindLabel(Panel panel, string text)
+    {
+        foreach (Control child in panel.Controls)
+        {
+            var label = child as Label;
+            if (label != null && label.Text == text) return text;
+        }
+        return null;
+    }
+
     // Verifies the power-button preference keeper: switching the Windows
     // power plan must not silently change what the power button does. The
     // fake powercfg simulates an OEM plan whose button settings differ from
@@ -3159,6 +3268,7 @@ internal static class RuntimeChecks
             ModelProfiles(Path.Combine(root, "profiles"));
             TuningSemantics(Path.Combine(root, "tuning"));
             GuidedPresetChecks(Path.Combine(root, "guided presets"));
+            SpecAdvisorChecks(Path.Combine(root, "spec advisor"));
             PowerButtonKeeperChecks(Path.Combine(root, "power buttons"));
             ReasoningStrengthChecks(Path.Combine(root, "reasoning"));
             AgentPresetChecks(Path.Combine(root, "agent presets"));

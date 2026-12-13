@@ -3680,13 +3680,25 @@ namespace BasaltLauncher
             int power = presetTouched
                 ? cpuPowerIndex
                 : (PowerPlan.ActiveTier() >= 0 ? PowerPlan.ActiveTier() : cpuPowerIndex);
+            // Speculative decoding advice is only as good as the live values
+            // it cites: the verification window (spec), the model's context
+            // ceiling, the KV precision and the KV-residency state the draft
+            // cache would interact with.
+            int liveSpec = specValues[Math.Max(0, Math.Min(specValues.Length - 1,
+                specIndex))];
+            int liveContext = modelInfo != null && modelInfo.Valid
+                ? (int)Math.Min(int.MaxValue, modelInfo.ContextLength) : 0;
+            int liveKvResident = residentIndex == 0 ? -1
+                : residentValues[Math.Max(0, Math.Min(
+                    residentValues.Length - 1, residentIndex))];
             using (var dialog = new AdvancedTuningForm(modelInfo, drafter,
                 draftExperts, mtpMaxT, mtpWindow, residentExperts, adaptSwaps,
                 residentBudgetGib, pleIo, pleInflight, conversationCacheMib,
                 conversationCacheDiskMib, modelInfo != null && modelInfo.HasDmtp &&
                     EngineCapabilities.SupportsDmtp(root), root,
                 poolWorkers, conversationSlots, conversationMinFreeMib,
-                goal, power))
+                goal, power, liveSpec, liveContext, liveKvResident,
+                residentIndex == 0))
             {
                 if (dialog.ShowDialog(this) == DialogResult.OK)
                 {

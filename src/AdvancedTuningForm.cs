@@ -42,6 +42,13 @@ namespace BasaltLauncher
         private readonly int[] mtpMaxTValues;
         private readonly string[] mtpWindowLabels;
         private readonly int[] mtpWindowValues;
+        private readonly string[] drafterDetails;
+        private readonly string[] draftExpertDetails;
+        private readonly string[] mtpMaxTDetails;
+        private readonly string[] mtpWindowDetails;
+        private readonly int kvResident;
+        private readonly bool kvResidentAuto;
+        private readonly int spec;
         private readonly int[] adaptValues;
         private readonly int[] residentBudgetValues;
         private readonly int[] pleInflightValues;
@@ -56,6 +63,10 @@ namespace BasaltLauncher
         private int draftExpertIndex;
         private int mtpMaxTIndex;
         private int mtpWindowIndex;
+        private Label drafterDetailLabel;
+        private Label draftExpertDetailLabel;
+        private Label mtpMaxTDetailLabel;
+        private Label mtpWindowDetailLabel;
         private int residentModeIndex;
         private int adaptIndex;
         private int residentBudgetIndex;
@@ -94,13 +105,21 @@ namespace BasaltLauncher
             int conversationCacheMib, int conversationCacheDiskMib,
             bool dmtpSupported = true, string root = null,
             int poolWorkers = -1, int slots = -1, int minFreeMib = -1,
-            int presetGoal = -1, int presetPower = -1)
+            int presetGoal = -1, int presetPower = -1, int spec = 8,
+            int contextLength = 0, int kvResident = -1,
+            bool kvResidentAuto = true)
         {
             this.info = info;
             // Seed the guided tab from the parent's live alignment so its
             // dropdowns open on the current goal/power instead of a placeholder.
             PresetGoal = presetGoal;
             PresetPower = presetPower;
+            // Speculative decoding guidance reads the live verification
+            // window, the model's context ceiling and the KV-residency state
+            // so the tips reflect reality, not a hard-coded default.
+            this.spec = spec;
+            this.kvResident = kvResident > 0 ? kvResident : -1;
+            this.kvResidentAuto = kvResidentAuto;
             PoolWorkersValue = poolWorkers;
             ConversationSlotsValue = slots;
             ConversationMinFreeMibValue = minFreeMib;
@@ -159,6 +178,8 @@ namespace BasaltLauncher
             {
                 draftExpertLabels[i] = DraftExpertsLabel(draftExpertValues[i]);
             }
+            draftExpertDetails = DraftingAdvisor.DraftExpertsOptionDetails(
+                draftExpertValues, defaultDraftExperts);
 
             mtpMaxTValues = BuildIntValues(MtpMaxTBase, Math.Max(0, Math.Min(16, mtpMaxT)));
             mtpMaxTLabels = new string[mtpMaxTValues.Length];
@@ -168,6 +189,7 @@ namespace BasaltLauncher
                     ? UiLanguage.T("跟随 spec", "Follow spec")
                     : mtpMaxTValues[i].ToString();
             }
+            mtpMaxTDetails = DraftingAdvisor.MtpMaxTOptionDetails(spec);
 
             mtpWindowValues = BuildIntValues(MtpWindowBase,
                 Math.Max(0, Math.Min(1048576, mtpWindow)));
@@ -176,6 +198,16 @@ namespace BasaltLauncher
             {
                 mtpWindowLabels[i] = MtpWindowLabel(mtpWindowValues[i]);
             }
+            int context = info != null && info.Valid
+                ? (int)Math.Min(int.MaxValue, info.ContextLength)
+                : contextLength;
+            mtpWindowDetails = DraftingAdvisor.MtpWindowOptionDetails(context,
+                kvResident, kvResidentAuto);
+            drafterDetails = DraftingAdvisor.DrafterOptionDetails(
+                info != null && info.Valid && info.HasDflash2,
+                info != null && info.Valid && info.HasMtp,
+                info != null && info.Valid && info.HasDmtp && dmtpSupported,
+                drafter);
 
             adaptValues = BuildIntValues(AdaptSwapBase,
                 Math.Max(0, Math.Min(4096, adaptSwaps)));
@@ -451,47 +483,115 @@ namespace BasaltLauncher
 
         private void BuildSpecPage(Panel page)
         {
+            // A live tip strip on top of the rows: it names the single
+            // highest-value change for the CURRENT selection, so the page
+            // answers "what should I tweak?" instead of listing switches.
+            Label tip = AddLabel(page, "", 0, 0, 434, 30, 7.2F,
+                Color.FromArgb(214, 178, 120), false);
             int total = (supportsDrafterChoice ? 1 : 0) +
                 (supportsDraftExperts ? 1 : 0) +
                 (supportsMtpMaxT ? 1 : 0) +
                 (supportsMtpWindow ? 1 : 0);
+            int step = total >= 4 ? 28 : total >= 3 ? 34 : total == 2 ? 44 : 48;
+            int firstRow = 34;
             int row = 0;
             if (supportsDrafterChoice)
             {
-                AddRow(page, row++, total, UiLanguage.T("草稿器", "Drafter"),
-                    UiLanguage.T("单卡 DFlash2/DMTP", "DFlash2/DMTP, 1 card"),
-                    drafterLabels, drafterIndex, delegate(int index)
+                AddRow(page, row, total, UiLanguage.T("草稿器", "Drafter"),
+                    "", drafterLabels, drafterIndex, null, delegate(int index)
                     {
                         drafterIndex = index;
-                    });
+                        UpdateSpecRows(tip);
+                    }, drafterDetails, firstRow, step, out drafterDetailLabel);
+                row++;
             }
             if (supportsDraftExperts)
             {
-                AddRow(page, row++, total, UiLanguage.T("草稿专家", "Draft experts"),
-                    DraftExpertsDetail(), draftExpertLabels, draftExpertIndex,
+                AddRow(page, row, total, UiLanguage.T("草稿专家", "Draft experts"),
+                    "", draftExpertLabels, draftExpertIndex, null,
                     delegate(int index)
                     {
                         draftExpertIndex = index;
-                    });
+                        UpdateSpecRows(tip);
+                    }, draftExpertDetails, firstRow, step,
+                    out draftExpertDetailLabel);
+                row++;
             }
             if (supportsMtpMaxT)
             {
-                AddRow(page, row++, total, UiLanguage.T("MTP 草稿上限", "MTP draft cap"),
-                    UiLanguage.T("0 = 跟随 spec", "0 = follow spec"),
-                    mtpMaxTLabels, mtpMaxTIndex, delegate(int index)
+                AddRow(page, row, total, UiLanguage.T("MTP 草稿上限", "MTP draft cap"),
+                    "", mtpMaxTLabels, mtpMaxTIndex, null, delegate(int index)
                     {
                         mtpMaxTIndex = index;
-                    });
+                        UpdateSpecRows(tip);
+                    }, mtpMaxTDetails, firstRow, step, out mtpMaxTDetailLabel);
+                row++;
             }
             if (supportsMtpWindow)
             {
-                AddRow(page, row++, total, UiLanguage.T("MTP 注意力窗口", "MTP attention window"),
-                    UiLanguage.T("0 = 全部；默认 32768", "0 = all; default 32768"),
-                    mtpWindowLabels, mtpWindowIndex, delegate(int index)
+                AddRow(page, row, total,
+                    UiLanguage.T("MTP 注意力窗口", "MTP attention window"),
+                    "", mtpWindowLabels, mtpWindowIndex, null, delegate(int index)
                     {
                         mtpWindowIndex = index;
-                    });
+                        UpdateSpecRows(tip);
+                    }, mtpWindowDetails, firstRow, step, out mtpWindowDetailLabel);
+                row++;
             }
+            UpdateSpecRows(tip);
+        }
+
+        // Refreshes every dynamic piece of the speculative decoding page:
+        // the per-row guidance next to each dropdown, the per-option details
+        // shown inside the popup, and the tip strip that names the best next
+        // move for the current selection.
+        private void UpdateSpecRows(Label tip)
+        {
+            if (tip == null || tip.IsDisposed) return;
+            if (drafterDetailLabel != null && !drafterDetailLabel.IsDisposed)
+            {
+                drafterDetailLabel.Text = DraftingAdvisor.DrafterRowDetail(
+                    drafterValues[Math.Max(0, Math.Min(drafterValues.Length - 1,
+                        drafterIndex))]);
+            }
+            if (draftExpertDetailLabel != null && !draftExpertDetailLabel.IsDisposed)
+            {
+                draftExpertDetailLabel.Text = DraftingAdvisor.DraftExpertsDetail(
+                    draftExpertValues[Math.Max(0, Math.Min(
+                        draftExpertValues.Length - 1, draftExpertIndex))],
+                    defaultDraftExperts);
+            }
+            if (mtpMaxTDetailLabel != null && !mtpMaxTDetailLabel.IsDisposed)
+            {
+                mtpMaxTDetailLabel.Text = DraftingAdvisor.MtpMaxTDetail(
+                    mtpMaxTValues[Math.Max(0, Math.Min(
+                        mtpMaxTValues.Length - 1, mtpMaxTIndex))], spec);
+            }
+            if (mtpWindowDetailLabel != null && !mtpWindowDetailLabel.IsDisposed)
+            {
+                mtpWindowDetailLabel.Text = DraftingAdvisor.MtpWindowDetail(
+                    mtpWindowValues[Math.Max(0, Math.Min(
+                        mtpWindowValues.Length - 1, mtpWindowIndex))],
+                    ContextTokens(), kvResident, kvResidentAuto);
+            }
+            string advice = DraftingAdvisor.SpecTip(
+                drafterValues[Math.Max(0, Math.Min(drafterValues.Length - 1,
+                    drafterIndex))],
+                mtpMaxTValues[Math.Max(0, Math.Min(
+                    mtpMaxTValues.Length - 1, mtpMaxTIndex))],
+                mtpWindowValues[Math.Max(0, Math.Min(
+                    mtpWindowValues.Length - 1, mtpWindowIndex))],
+                spec, kvResident, kvResidentAuto, ContextTokens());
+            tip.Text = string.IsNullOrEmpty(advice)
+                ? UiLanguage.T("当前组合已是合理起点；下拉里有逐项说明",
+                    "Current combination is a sensible start; each dropdown lists its options.")
+                : advice;
+        }
+
+        private int ContextTokens()
+        {
+            return info != null && info.Valid
+                ? (int)Math.Min(int.MaxValue, info.ContextLength) : 0;
         }
 
         private void BuildExpertPage(Panel page)
@@ -665,7 +765,23 @@ namespace BasaltLauncher
             string detail, string[] labels, int selected, string displayText,
             Action<int> changed)
         {
-            int top = RowTop(index, count);
+            Label detailLabel;
+            return AddRow(page, index, count, title, detail, labels, selected,
+                displayText, changed, null, 0, 0, out detailLabel);
+        }
+
+        // Full row builder. The extra parameters power the speculative
+        // decoding page: a caller-supplied top offset and row pitch (the tip
+        // strip occupies the top of the page), a detail label captured for
+        // later refresh, and per-option popup explanations.
+        private SetupSelect AddRow(Panel page, int index, int count, string title,
+            string detail, string[] labels, int selected, string displayText,
+            Action<int> changed, string[] optionDetails, int topOverride,
+            int stepOverride, out Label detailLabel)
+        {
+            int top = topOverride > 0
+                ? topOverride + index * stepOverride
+                : RowTop(index, count);
             AddLabel(page, title, 0, top, 148, 18, 8.8F,
                 Color.FromArgb(226, 233, 241), true);
             var select = new SetupSelect();
@@ -689,16 +805,16 @@ namespace BasaltLauncher
                     selected = choice;
                     select.Text = labels[choice];
                     changed(choice);
-                });
+                }, optionDetails);
             };
             page.Controls.Add(select);
-            AddLabel(page, detail, 312, top - 2, 122, 28, 6.7F,
+            detailLabel = AddLabel(page, detail, 312, top - 2, 122, 28, 6.7F,
                 Color.FromArgb(106, 119, 133), false);
             return select;
         }
 
         private void ShowChoice(SetupSelect anchor, string[] labels, int selected,
-            Action<int> chosen)
+            Action<int> chosen, string[] optionDetails)
         {
             if (activePopup != null && !activePopup.IsDisposed)
             {
@@ -709,7 +825,8 @@ namespace BasaltLauncher
             var details = new string[labels.Length];
             for (int i = 0; i < details.Length; i++)
             {
-                details[i] = "";
+                details[i] = optionDetails != null &&
+                    i < optionDetails.Length ? optionDetails[i] : "";
             }
             var popup = new OptionPopup(anchor, labels, details, selected, chosen);
             popup.FormClosed += delegate
@@ -738,15 +855,6 @@ namespace BasaltLauncher
                     : UiLanguage.T("全部（0）", "All (0)");
             }
             return value.ToString();
-        }
-
-        private string DraftExpertsDetail()
-        {
-            string arch = (info == null ? "" : info.Architecture ?? "")
-                .Trim().ToLowerInvariant();
-            return arch == "ernie55"
-                ? UiLanguage.T("0 释放草稿专家显存", "0 frees draft expert VRAM")
-                : UiLanguage.T("0 = 全部 128 个专家", "0 = all 128 experts");
         }
 
         private static string[] AdaptSwapLabels(int[] values)
