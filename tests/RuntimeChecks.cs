@@ -2571,6 +2571,82 @@ internal static class RuntimeChecks
             Assert(pages.Count == titles.Count, "Every Advanced tab has a page");
         }
         GpuInfo.LongContextMode = false;
+
+        // --- Max-running persistence and visibility (the user's complaint:
+        // they set 2, reopened the panel and it silently fell back to 1,
+        // leaving them unable to tell what the engine actually runs). ---
+        string maxRoot = Path.Combine(root, "max-running");
+        Directory.CreateDirectory(maxRoot);
+        string maxModel = Path.Combine(maxRoot, "models", "max.basalt");
+        CreateModel(maxModel, "qwen4exp", 262144, true, true, true);
+        SetupWizardForm.EnsureConfigs(maxRoot, maxModel, "max");
+
+        // (a) A value saved in the engine section (the shape the launcher
+        // leaves behind after ApplyModelProfile removes the engine-level
+        // key and keeps only the model entry) must still be read back.
+        // The panel reads the FIRST config whose model entry matches, so
+        // every preset for this model gets the same engine-section shape.
+        string[] maxConfigs = Directory.GetFiles(maxRoot, "basalt_config*.json");
+        Assert(maxConfigs.Length > 0, "Preset configs exist for the max-running root");
+        foreach (string configPath in maxConfigs)
+        {
+            var doc = LauncherConfig.Read(configPath);
+            var engine = LauncherConfig.Section(doc, "engine");
+            var entry = (Dictionary<string, object>)((IList)doc["models"])[0];
+            entry.Remove("max-running");
+            engine["max-running"] = 2;
+            LauncherConfig.Write(configPath, LauncherConfig.Serialize(doc));
+        }
+        var fromEngine = EngineTuning.Load(maxRoot, maxModel, "max");
+        Assert(fromEngine.MaxRunning == 2,
+            "max-running saved in the engine section is read back (was invisible before)");
+
+        // (b) A preset match must now account for max running: a config
+        // whose every other knob equals a preset but whose concurrency is
+        // 2 no longer claims that preset, and the header states the live
+        // value the engine will run with.
+        using (var maxForm = new EngineTuningForm(maxRoot, maxModel, null, "max"))
+        {
+            var hint = (Label)typeof(EngineTuningForm)
+                .GetField("presetHintLabel", flags).GetValue(maxForm);
+            var maxInput = (SetupInput)typeof(EngineTuningForm)
+                .GetField("maxRunningInput", flags).GetValue(maxForm);
+            Assert(maxInput.Text == "2",
+                "A saved concurrency of 2 survives reopening the panel");
+            Assert(hint.Text.Contains("最大并发 2"),
+                "The custom-config header names the live max running value");
+
+            // (c) Applying a guided preset pins max running back to 1 and
+            // says so, instead of silently dropping the user's 2.
+            var apply = typeof(EngineTuningForm).GetMethod("ApplyPreset", flags);
+            typeof(EngineTuningForm).GetField("presetIndex", flags).SetValue(maxForm, 2);
+            apply.Invoke(maxForm, null);
+            Assert(maxInput.Text == "1",
+                "Applying a preset pins max running to the preset value");
+            Assert(hint.Text.Contains("最大并发已改为 1"),
+                "The preset header reports that max running was changed");
+        }
+
+        // (d) The range hint next to the input reflects the value that will
+        // actually run once it differs from what was loaded.
+        using (var hintForm = new EngineTuningForm(maxRoot, maxModel, null, "max"))
+        {
+            var hintLabel = (Label)typeof(EngineTuningForm)
+                .GetField("maxRunningHintLabel", flags).GetValue(hintForm);
+            Assert(hintLabel.Text.Contains("1–64"),
+                "The hint shows the allowed range while the value is unchanged");
+            var maxInput = (SetupInput)typeof(EngineTuningForm)
+                .GetField("maxRunningInput", flags).GetValue(hintForm);
+            maxInput.Text = "3";
+            Assert(hintLabel.Text.Contains("将按 3 运行") &&
+                hintLabel.Text.Contains("已保存为 2"),
+                "The hint reports the effective value once the user edits it");
+        }
+        // ApplyPreset sets the global GpuInfo.LongContextMode from the
+        // preset's LongContext flag; the Ada VRAM-clamp assertions in
+        // GpuChecks assume the default off state, so restore it here rather
+        // than leaking it into the rest of the suite.
+        GpuInfo.LongContextMode = false;
     }
 
     // Verifies the speculative decoding page gives real guidance: every

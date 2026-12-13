@@ -802,7 +802,13 @@ namespace BasaltLauncher
             tuning.ConversationCacheDiskMib = tuning.SupportsConversationCache
                 ? ReadInt(effective, "conversation-cache-disk-mib", 0, 0, 1048576)
                 : 0;
-            if (model.TryGetValue("max-running", out value))
+            // Every other knob is read from the effective dict (the model
+            // entry wins, the engine section fills the gap). max-running
+            // alone read the model entry only, so a value that lived in the
+            // engine section — the shape ApplyModelProfile leaves behind when
+            // it removes the engine-level key — was invisible here and the
+            // field fell back to the default 1. Read the same dict.
+            if (effective.TryGetValue("max-running", out value))
             {
                 int maxRunning;
                 if (int.TryParse(Convert.ToString(value), NumberStyles.Integer,
@@ -2238,6 +2244,16 @@ namespace BasaltLauncher
         private int conversationSlots;
         private int conversationMinFreeMib;
         private readonly SetupInput maxRunningInput;
+        // The static range hint next to the max-running input. Kept as a
+        // field so it can show the value the engine ACTUALLY runs with
+        // ("saved 2 -> 1") instead of only the allowed range.
+        private readonly Label maxRunningHintLabel;
+        // The max-running value as it was on open, before any preset or
+        // reset pass could overwrite it. ApplyPreset and ResetDefaults use it
+        // to warn when they silently pull the field back to 1 (or the
+        // recommended default), so the user never wonders where the number
+        // they typed went.
+        private int initialMaxRunning;
         private readonly Label statusLabel;
         private readonly SetupSelect presetSelect;
         private readonly SetupSelect cpuPowerSelect;
@@ -2720,10 +2736,14 @@ namespace BasaltLauncher
             maxRunningInput.Text = tuning.MaxRunning.ToString(CultureInfo.InvariantCulture);
             maxRunningInput.Enabled = maxRunningLimit > 1;
             speedCard.Controls.Add(maxRunningInput);
-            AddLabel(speedCard, maxRunningLimit <= 1
-                    ? UiLanguage.T("该模型仅支持单序列", "This model runs one slot")
-                    : UiLanguage.T("1–" + maxRunningLimit + "；同时请求", "1–" + maxRunningLimit + "; simultaneous"),
-                154, 249, 146, 30, 6.8F, Color.FromArgb(106, 119, 133), false);
+            initialMaxRunning = tuning.MaxRunning;
+            maxRunningHintLabel = AddLabel(speedCard, "", 154, 249, 146, 30,
+                6.8F, Color.FromArgb(106, 119, 133), false);
+            // SetupInput.OnTextChanged is a protected override that does not
+            // raise Control.TextChanged, so the handler must sit on the input
+            // itself (same pattern as ramInput above), not on the label.
+            maxRunningInput.TextChanged += delegate { UpdateMaxRunningHint(); };
+            UpdateMaxRunningHint();
 
             UpdateKvResidentUi();
             // The reasoning-strength knobs are config-schema keys served by
@@ -2731,7 +2751,7 @@ namespace BasaltLauncher
             // is laid out to make room for it. The cards grew by 64px for the
             // guard labels, so the footer moves down by the same amount.
             bool reasoning = tuning.SupportsReasoningStrength;
-            int footerTop = reasoning ? 624 : 528;
+            int footerTop = reasoning ? 648 : 552;
             BuildReasoningCard(reasoning, footerTop - 96);
             statusLabel = AddLabel(this, "", 18, footerTop, 644, 18,
                 7.4F, Color.FromArgb(219, 132, 132), false);
@@ -2792,13 +2812,58 @@ namespace BasaltLauncher
             vramInput.Text = defaults.VramReserveMib.ToString(CultureInfo.InvariantCulture);
             ramInput.Text = defaults.RamReserveMib.ToString(CultureInfo.InvariantCulture);
             LastRamReserveMib = defaults.RamReserveMib;
-            maxRunningInput.Text = Math.Min(maxRunningLimit, defaults.MaxRunning)
+            int defaultMaxRunning = Math.Max(1, Math.Min(maxRunningLimit,
+                defaults.MaxRunning));
+            bool maxRunningChanged = maxRunningLimit > 1 &&
+                initialMaxRunning != defaultMaxRunning;
+            maxRunningInput.Text = defaultMaxRunning
                 .ToString(CultureInfo.InvariantCulture);
 
             UpdateKvResidentUi();
             UpdatePrefillDetail();
             ShowStatus(UiLanguage.T("已恢复默认值，点击“保存”后生效。",
-                "Defaults restored. Save to apply."), false);
+                "Defaults restored. Save to apply.") +
+                (maxRunningChanged
+                    ? UiLanguage.T("（最大并发 " + initialMaxRunning + " → " +
+                        defaultMaxRunning + "）",
+                        " (max running " + initialMaxRunning + " -> " +
+                        defaultMaxRunning + ")")
+                    : ""), false);
+        }
+
+        /// <summary>
+        /// Keeps the hint next to the max-running input truthful. The static
+        /// range text only says what is ALLOWED (1..limit); it never said
+        /// what the engine will actually run. When the field shows a value
+        /// different from what was loaded — because a guided preset or Reset
+        /// pulled it back — the hint says so, so the user can always tell
+        /// "what is the value that will actually run".
+        /// </summary>
+        private void UpdateMaxRunningHint()
+        {
+            if (maxRunningHintLabel == null || maxRunningInput == null) return;
+            if (maxRunningLimit <= 1)
+            {
+                maxRunningHintLabel.Text = UiLanguage.T(
+                    "该模型仅支持单序列", "This model runs one slot");
+                return;
+            }
+            int current;
+            int.TryParse(maxRunningInput.Text.Trim(), NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out current);
+            int effective = Math.Max(1, Math.Min(maxRunningLimit, current));
+            if (effective == initialMaxRunning)
+            {
+                maxRunningHintLabel.Text = UiLanguage.T(
+                    "1–" + maxRunningLimit + "；同时请求",
+                    "1–" + maxRunningLimit + "; simultaneous");
+            }
+            else
+            {
+                maxRunningHintLabel.Text = UiLanguage.T(
+                    "将按 " + effective + " 运行（已保存为 " + initialMaxRunning + "）",
+                    "Will run " + effective + " (saved " + initialMaxRunning + ")");
+            }
         }
 
         internal static string[] PresetLabels()
@@ -3229,12 +3294,19 @@ namespace BasaltLauncher
                     " " + powerPlanName;
             cpuPowerSelect.Text = CpuPowerLabel(cpuPowerIndex);
 
+            // Max running is part of the identity of a preset too: every
+            // guided preset pins it to 1. Without this comparison a config
+            // saved with a different concurrency still "matched" the preset,
+            // so the header claimed a preset the values did not fully agree
+            // with — and the next ApplyPreset silently dropped the 2.
+            int effectiveMaxRunning = Math.Max(1, Math.Min(maxRunningLimit,
+                tuning.MaxRunning));
             if (!supportsPrefillCpuShare)
             {
                 presetHintLabel.Text = UiLanguage.T(
                     "下方为当前生效参数；可直接修改，或选方案一键套用。",
                     "Below are the live values; edit directly or pick a preset.")
-                    + powerNote;
+                    + powerNote + LiveValueNote(effectiveMaxRunning);
                 return;
             }
             for (int goal = 0; goal < 3; goal++)
@@ -3253,7 +3325,8 @@ namespace BasaltLauncher
                         tuning.AdaptSwaps != p.AdaptSwaps ||
                         !string.Equals(tuning.PleIo ?? "direct", p.PleIo ?? "direct",
                             StringComparison.OrdinalIgnoreCase) ||
-                        tuning.PrefillCpuSharePercent != p.CpuShare100W)
+                        tuning.PrefillCpuSharePercent != p.CpuShare100W ||
+                        effectiveMaxRunning != p.MaxRunning)
                     {
                         continue;
                     }
@@ -3268,10 +3341,28 @@ namespace BasaltLauncher
                     return;
                 }
             }
+            // No preset matches the loaded values. Show the live values so the
+            // user can always see what the engine will actually run with —
+            // including max running, which every preset forces back to 1.
             presetHintLabel.Text = UiLanguage.T(
                 "下方为当前生效参数（自定义）；可直接修改，或选方案一键套用。",
                 "Below are the live values (custom); edit directly or pick a preset.")
-                + powerNote;
+                + powerNote + LiveValueNote(effectiveMaxRunning);
+        }
+
+        /// <summary>
+        /// A short suffix for the custom-config hint that names the value the
+        /// engine will actually run. Max running is the knob the user most
+        /// often adjusts and most often loses to a preset, so it is the one
+        /// value quoted here.
+        /// </summary>
+        private string LiveValueNote(int effectiveMaxRunning)
+        {
+            if (maxRunningLimit <= 1) return "";
+            return " · " + UiLanguage.T(
+                "当前最大并发 " + effectiveMaxRunning + "，保存后引擎按此值运行",
+                "Current max running " + effectiveMaxRunning +
+                "; the engine runs with it after Save");
         }
 
         private void ApplyPreset()
@@ -3340,8 +3431,10 @@ namespace BasaltLauncher
             vramInput.Text = p.VramReserveMib.ToString(CultureInfo.InvariantCulture);
             ramInput.Text = p.RamReserveMib.ToString(CultureInfo.InvariantCulture);
             LastRamReserveMib = p.RamReserveMib;
-            maxRunningInput.Text = Math.Min(maxRunningLimit, p.MaxRunning)
-                .ToString(CultureInfo.InvariantCulture);
+            int presetMaxRunning = Math.Max(1, Math.Min(maxRunningLimit, p.MaxRunning));
+            bool maxRunningOverridden = maxRunningLimit > 1 &&
+                initialMaxRunning != presetMaxRunning;
+            maxRunningInput.Text = presetMaxRunning.ToString(CultureInfo.InvariantCulture);
             prefillCpuShareInput.Text = supportsPrefillCpuShare
                 ? p.CpuShare100W.ToString(CultureInfo.InvariantCulture) : "";
 
@@ -3360,6 +3453,17 @@ namespace BasaltLauncher
                     : FormatTokens(p.ContextTokens);
             presetHintLabel.Text = p.Name + " · " + UiLanguage.T("上下文", "Context") +
                 " " + ctxName + " · " + p.Hint;
+            if (maxRunningOverridden)
+            {
+                // Every guided preset pins max-running to 1. If the loaded
+                // config carried a different value, say so here instead of
+                // silently dropping it — the user asked "where did my 2 go?".
+                presetHintLabel.Text += UiLanguage.T(
+                    " · 最大并发已改为 " + presetMaxRunning + "（原 " +
+                    initialMaxRunning + "）",
+                    " · max running set to " + presetMaxRunning + " (was " +
+                    initialMaxRunning + ")");
+            }
         }
 
         // Returns the applied plan name, or null when the switch failed.
