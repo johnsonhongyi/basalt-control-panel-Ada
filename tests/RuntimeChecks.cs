@@ -2592,11 +2592,25 @@ internal static class RuntimeChecks
                         System.Globalization.CultureInfo.InvariantCulture) &&
                 diskSelect.Text == "4 GiB",
                 "One-click fill applies the recommended values");
-            // The recommended cap is derived from the machine (half the RAM,
-            // clamped to [8, 32] GiB), not hard-coded, so the filled figure
-            // must agree with the rule on whatever machine runs the check.
-            Assert(int.Parse(capInput.Text) >= 8 && int.Parse(capInput.Text) <= 32,
-                "The recommended resident cap stays inside the documented range");
+            // The recommended cap is 自动 (0) on every machine, not a
+            // machine-derived figure: the user settled it ("这里说了常驻上限
+            // 0 比较好，应该按 0 作为默认值"). A fixed cap is either wasteful
+            // (a hard 16 GiB on a 64 GiB box leaves RAM idle) or refused by
+            // the engine, and the reference column already quotes what 自动
+            // would really hold.
+            Assert(MemoryGuardAdvisor.RecommendedResidentBudgetGib() == 0,
+                "The recommended resident cap is 0 = auto, not a fixed figure");
+            Assert(capInput.Text == "0",
+                "One-click fill leaves the resident cap on 自动");
+            // The confirmation line must quote the automatic figure rather
+            // than "常驻上限 0 GiB", which reads like "nothing resident".
+            var memoryPageLabel = (Label)typeof(AdvancedTuningForm)
+                .GetField("memoryPageLabel", flags).GetValue(dialog);
+            Assert(memoryPageLabel.Text.Contains("自动") &&
+                memoryPageLabel.Text.Contains(
+                    MemoryGuardAdvisor.FormatMib(MemoryGuardAdvisor
+                        .AutoResidentEstimateMib(2048))),
+                "The one-click confirmation quotes what 自动 would hold");
             Assert((bool)typeof(AdvancedTuningForm)
                 .GetProperty("MemoryPageTouched",
                     System.Reflection.BindingFlags.Instance |
@@ -3366,9 +3380,9 @@ internal static class RuntimeChecks
         // --- The reference data the memory page quotes ----------------------
         // The user asked what 0 (自动) would actually use. The figures below
         // are the whole answer in numbers: the auto estimate is total RAM
-        // minus the reserve minus a further GiB of slack, the recommended
-        // fixed cap is half the machine's RAM clamped to 8..32 GiB, and the
-        // disk tier's per-conversation cost is quoted per session.
+        // minus the reserve minus a further GiB of slack, the recommended cap
+        // is 自动 (0) on every machine, and the disk tier's per-conversation
+        // cost is quoted per session.
         long ram = MemoryGuardAdvisor.TotalRamMib();
         Assert(MemoryGuardAdvisor.AutoResidentEstimateMib(2048) ==
             Math.Max(0, ram - 2048 - 1024),
@@ -3381,24 +3395,18 @@ internal static class RuntimeChecks
             "A negative reserve is clamped, not subtracted twice");
         Assert(MemoryGuardAdvisor.AutoResidentEstimateMib(int.MaxValue) == 0,
             "An absurd reserve yields no estimate rather than a negative one");
-        int recommendedCap = MemoryGuardAdvisor.RecommendedResidentBudgetGib();
-        Assert(recommendedCap >= MemoryGuardAdvisor.MinResidentBudgetGib &&
-            recommendedCap <= MemoryGuardAdvisor.MaxResidentBudgetGib,
-            "The recommended cap stays inside the documented range");
-        // Half the RAM in whole GiB (ram / 1024 / 2), clamped to 8..32. The
-        // earlier ram/2048/2 formula was off by a factor of two: on a 32 GiB
-        // machine it demanded 8 where the documented rule says 16.
-        int expectedCap = (int)Math.Min(
-            Math.Max(MemoryGuardAdvisor.MinResidentBudgetGib, ram / 1024 / 2),
-            MemoryGuardAdvisor.MaxResidentBudgetGib);
-        Assert(recommendedCap == expectedCap,
-            "The recommended cap is half the installed RAM, clamped (" +
-            "ram=" + ram + " recommended=" + recommendedCap +
-            " expected=" + expectedCap + ")");
-        // The documented examples must hold on a machine of that size.
+        // The recommendation is 自动 (0) on every machine. It used to be
+        // half the installed RAM clamped to 8..32 GiB; the user settled it:
+        // "这里说了常驻上限 0 比较好，应该按 0 作为默认值". The engine sizes
+        // the tier itself, so a fixed cap is either wasteful or refused, and
+        // AutoResidentEstimateMib above is what quotes the resulting figure.
+        Assert(MemoryGuardAdvisor.RecommendedResidentBudgetGib() == 0,
+            "The recommended resident cap is 自动 (0) on every machine");
+        // The ladder bounds still hold: they describe what the advanced tab
+        // offers, not what it recommends.
         Assert(MemoryGuardAdvisor.MinResidentBudgetGib == 8 &&
             MemoryGuardAdvisor.MaxResidentBudgetGib == 32,
-            "The cap range is the documented 8..32 GiB");
+            "The cap ladder range is the documented 8..32 GiB");
         Assert(MemoryGuardAdvisor.FormatMib(4096) == "4 GiB" &&
             MemoryGuardAdvisor.FormatMib(2048) == "2 GiB" &&
             MemoryGuardAdvisor.FormatMib(1536) == "1536 MiB" &&

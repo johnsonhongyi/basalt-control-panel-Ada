@@ -572,6 +572,13 @@ namespace BasaltLauncher
         //     chosen budget parks, so the user can tell whether 0 or a budget
         //     fits their workload before touching it.
         //
+        // And the third ask settled the default itself: "这里说了常驻上限 0
+        // 比较好，应该按 0 作为默认值". The cap therefore starts on 自动 (0)
+        // whenever there is nothing saved to honour — a fresh config, or a
+        // config whose saved cap is the old derived figure rather than a value
+        // the user typed. The reference column keeps quoting the 自动 figure
+        // so the change is still visible in numbers, not just in words.
+        //
         // Layout: the page panel is 434x186 and the form's OK/Cancel row sits
         // at y=304, so everything must fit inside 186px. A 28px hint strip,
         // three 36px rows (the same pitch AddRow uses for four or more rows)
@@ -814,11 +821,16 @@ namespace BasaltLauncher
 
         /// <summary>
         /// Fills every lever the memory guard advises with its recommended
-        /// value: the disk tier at 4096 MiB, the resident cap at the figure
-        /// derived from this machine's RAM and the reserve at the engine
-        /// default 2048 MiB. The user can still edit any field afterwards;
-        /// the values are only a starting point. The summary line quotes the
-        /// same figures so the confirmation matches what was filled.
+        /// value: the disk tier at 4096 MiB, the resident cap on 自动 (0) and
+        /// the reserve at the engine default 2048 MiB. The cap recommendation
+        /// is 0 rather than a machine-derived figure because the user settled
+        /// it ("这里说了常驻上限 0 比较好，应该按 0 作为默认值"): the engine
+        /// sizes the resident tier itself from the free RAM above the safety
+        /// floor, so a fixed number is either wasteful or refused. The
+        /// confirmation line quotes what 自动 would really hold, so the user
+        /// still sees the figure the recommendation produces. The user can
+        /// still edit any field afterwards; the values are only a starting
+        /// point.
         /// </summary>
         private void ApplyMemoryRecommendations()
         {
@@ -842,11 +854,25 @@ namespace BasaltLauncher
             }
             if (memoryPageLabel != null)
             {
+                // The cap is now 0 = 自动, so quoting "常驻上限 0 GiB" alone
+                // would read like "nothing resident". Quote the automatic
+                // figure next to it instead — that is the reference data the
+                // user asked for, and it is the honest description of what
+                // the recommendation produces.
+                long autoEstimate = MemoryGuardAdvisor.AutoResidentEstimateMib(
+                    MemoryGuardAdvisor.DefaultRamReserveMib);
+                string capText = recommendedCap <= 0
+                    ? UiLanguage.T("常驻上限自动（约 " +
+                        MemoryGuardAdvisor.FormatMib(autoEstimate) + "）",
+                        "resident cap auto (about " +
+                        MemoryGuardAdvisor.FormatMib(autoEstimate) + ")")
+                    : UiLanguage.T("常驻上限 " + recommendedCap + " GiB",
+                        "resident cap " + recommendedCap + " GiB");
                 memoryPageLabel.Text = UiLanguage.T(
-                    "已填入推荐值：磁盘层 4096 MiB、常驻上限 " + recommendedCap +
-                    " GiB、预留 2048 MiB。仍可手动修改。",
-                    "Recommended values filled: disk tier 4096 MiB, resident cap " +
-                    recommendedCap + " GiB, reserve 2048 MiB. Edit any field to refine.");
+                    "已填入推荐值：磁盘层 4096 MiB、" + capText +
+                    "、预留 2048 MiB。仍可手动修改。",
+                    "Recommended values filled: disk tier 4096 MiB, " + capText +
+                    ", reserve 2048 MiB. Edit any field to refine.");
                 memoryPageLabel.ForeColor = Color.FromArgb(78, 211, 154);
             }
             RefreshMemoryHints();

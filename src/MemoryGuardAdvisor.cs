@@ -46,49 +46,42 @@ namespace BasaltLauncher
         // configuration: a 4096 MiB disk tier is the floor the suggestion text
         // already names ("set 4096+").
         //
-        // The resident cap recommendation is deliberately NOT a fixed number.
+        // The resident cap recommendation is 自动 (0), not a fixed number.
         // The user asked "16 GiB 是不是直接限制了模型内存上限？0 自动是不是更好？
-        // 需要给出默认 0 会用多少内存的参考数据". The engine's own rule for the
-        // automatic value is "free RAM above the safety floor, capped at the
-        // experts the GPUs do not hold" (docs/configuration/index.md), i.e. it
-        // depends on the machine, not on the model. AutoAutoCapGib therefore
-        // derives the figure from the installed RAM and quotes it next to the
-        // control, so the user sees what "自动" would actually use instead of
-        // guessing. A hard 16 GiB cap on a 64 GiB machine leaves RAM idle; on
-        // a 16 GiB machine it can be refused outright ("a value that would
-        // leave less than the floor is refused with the largest safe value",
-        // docs/running.md "Memory floors").
+        // 需要给出默认 0 会用多少内存的参考数据" and then settled it:
+        // "这里说了常驻上限 0 比较好，应该按 0 作为默认值". The engine's own
+        // rule for the automatic value is "free RAM above the safety floor,
+        // capped at the experts the GPUs do not hold" (docs/configuration/
+        // index.md), i.e. it depends on the machine, not on the model — so a
+        // fixed cap is always either wasteful (a hard 16 GiB on a 64 GiB box
+        // leaves RAM idle) or refused outright ("a value that would leave less
+        // than the floor is refused with the largest safe value", docs/
+        // running.md "Memory floors"). What the user needed was the reference
+        // figure next to the control, which AutoResidentEstimateMib now
+        // supplies, so the recommendation is 0 and the number is quoted.
         internal const int RecommendedDiskTierMib = 4096;
-        // The largest fixed cap the one-click button may fill in. Anything
+        // The largest fixed cap the advanced tab's ladder offers. Anything
         // larger is better left on 自动 (0): the engine already sizes the
-        // resident tier from the free RAM above the reserve.
+        // resident tier from the free RAM above the reserve. It is a bound on
+        // the ladder's top rung, not a recommended value.
         internal const int MaxResidentBudgetGib = 32;
-        // The minimum fixed cap when the machine is too small for the rule
-        // above (under 16 GiB of RAM). The engine refuses a cap that would
-        // leave less than its floor, so the floor value is never below 8.
+        // The smallest fixed cap the ladder offers above 自动 (0). The engine
+        // refuses a cap that would leave less than its floor, so 8 GiB is the
+        // bottom rung a user can realistically pick.
         internal const int MinResidentBudgetGib = 8;
 
         /// <summary>
-        /// The resident-cap figure the "一键优化" button fills in, derived from
-        /// the machine rather than hard-coded: at least 8 GiB, at most half the
-        /// installed RAM and never more than MaxResidentBudgetGib. On a 32 GiB
-        /// machine that is 16 GiB, on 64 GiB 32 GiB, on a 16 GiB machine 8 GiB.
+        /// The resident-cap figure the "一键优化" button fills in. It is 自动
+        /// (0) on every machine: the engine sizes the tier itself from the
+        /// free RAM above the safety floor, which is exactly what the user
+        /// concluded ("0 自动比较好，应该按 0 作为默认值"). The figure 自动
+        /// would really hold is quoted next to the control by
+        /// AutoResidentEstimateMib, so the user still sees a number before
+        /// committing — that was the other half of the request.
         /// </summary>
         internal static int RecommendedResidentBudgetGib()
         {
-            long totalMib = TotalRamMib();
-            if (totalMib <= 0)
-            {
-                // RAM could not be read: fall back to the documented ceiling
-                // the advanced tab quotes, which is safe on every machine.
-                return MaxResidentBudgetGib;
-            }
-            // Half in MiB, then floored to whole GiB: rounding the total to
-            // GiB FIRST would shave a GiB off odd-sized machines (a 32767 MiB
-            // box must still recommend 16, not 15).
-            long half = totalMib / 2 / 1024;
-            if (half < MinResidentBudgetGib) return MinResidentBudgetGib;
-            return (int)Math.Min(half, MaxResidentBudgetGib);
+            return 0;
         }
 
         /// <summary>
