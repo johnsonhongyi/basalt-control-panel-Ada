@@ -3931,6 +3931,251 @@ internal static class RuntimeChecks
         {
             Environment.SetEnvironmentVariable("WORKBUDDY_HOME", null);
         }
+
+        // --- Cherry Studio ---
+        // The app keeps providers and models in cherrystudio.sqlite (WAL
+        // mode). 一键配置 upserts the basalt rows with every capability on;
+        // re-配置 retargets the endpoint; Undo removes the rows. Every step
+        // must keep the table's indexes in step with its rows (the check
+        // SQLite's integrity_check performs as "wrong # of entries in
+        // index ..."), so index agreement is asserted after each mutation.
+        string cherryFixture = FindCherryFixture();
+        if (cherryFixture != null)
+        {
+            string cherryHome = Path.Combine(root, "cherrystudio-home");
+            Directory.CreateDirectory(cherryHome);
+            string cherryDb = Path.Combine(cherryHome, "cherrystudio.sqlite");
+            File.Copy(cherryFixture, cherryDb, true);
+            if (File.Exists(cherryFixture + "-wal"))
+            {
+                File.Copy(cherryFixture + "-wal", cherryDb + "-wal", true);
+            }
+            Environment.SetEnvironmentVariable("CHERRYSTUDIO_DATA", cherryHome);
+            try
+            {
+                var csBefore = AgentPresets.Inspect(AgentPresetKind.CherryStudio);
+                Assert(csBefore.Installed && !csBefore.Ready,
+                    "A fresh Cherry Studio home reports the broken " +
+                    "auto-refresh config (installed but not ready): " +
+                    csBefore.State);
+
+                string cherryModel = "Qwen4-35B-A3B-abliterated-NVFP4";
+                var csOutcome = AgentPresets.Configure(AgentPresetKind.CherryStudio,
+                    baseUrl, "local", cherryModel);
+                Assert(csOutcome.Applied,
+                    "Cherry Studio configure writes the rows: " + csOutcome.Message);
+                AssertCherryIndexAgreement(cherryDb);
+                AssertCherryRowAligned(cherryDb, baseUrl, cherryModel);
+
+                var csAfter = AgentPresets.Inspect(AgentPresetKind.CherryStudio);
+                Assert(csAfter.Ready && csAfter.HasBasalt,
+                    "Cherry Studio reports ready after configure: " + csAfter.State);
+
+                // Re-配置 on another port retargets the endpoint without
+                // duplicating rows; indexes stay in step.
+                string retarget = "http://127.0.0.1:8085/v1";
+                var csRe = AgentPresets.Configure(AgentPresetKind.CherryStudio,
+                    retarget, "local", cherryModel);
+                Assert(csRe.Applied,
+                    "Cherry Studio re-configure applies: " + csRe.Message);
+                AssertCherryIndexAgreement(cherryDb);
+                AssertCherryRetargeted(cherryDb, retarget);
+
+                // Undo removes the basalt provider and its models.
+                var csUndo = AgentPresets.Undo(AgentPresetKind.CherryStudio);
+                Assert(csUndo.Applied,
+                    "Cherry Studio undo removes the rows: " + csUndo.Message);
+                AssertCherryIndexAgreement(cherryDb);
+                var csUndone = AgentPresets.Inspect(AgentPresetKind.CherryStudio);
+                Assert(!csUndone.HasBasalt,
+                    "Cherry Studio reports nothing after undo: " + csUndone.State);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("CHERRYSTUDIO_DATA", null);
+            }
+        }
+        else
+        {
+            Console.WriteLine(
+                "SKIP Cherry Studio checks (tests/fixtures/cherrystudio-mini.sqlite not found)");
+        }
+    }
+
+    // Locates the committed mini database used by the Cherry Studio checks.
+    private static string FindCherryFixture()
+    {
+        string overridePath =
+            Environment.GetEnvironmentVariable("CHERRY_TEST_FIXTURE");
+        if (!string.IsNullOrEmpty(overridePath) && File.Exists(overridePath))
+        {
+            return overridePath;
+        }
+        string[] candidates =
+        {
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+                "cherrystudio-mini.sqlite"),
+            Path.Combine(Environment.CurrentDirectory, "tests", "fixtures",
+                "cherrystudio-mini.sqlite"),
+            Path.Combine(Environment.CurrentDirectory, "fixtures",
+                "cherrystudio-mini.sqlite"),
+        };
+        foreach (string candidate in candidates)
+        {
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    // Asserts every index over user_provider / user_model holds exactly one
+    // entry per table row.
+    private static void AssertCherryIndexAgreement(string dbPath)
+    {
+        using (var db = new CherryStudioDatabase(dbPath))
+        {
+            List<CherryStudioTable> tables = db.LoadTables(
+                "user_provider", "user_model");
+            foreach (CherryStudioTable table in tables)
+            {
+                int rows = db.Scan(table).Count;
+                foreach (CherryStudioIndex index in table.Indexes)
+                {
+                    if (index.ColumnIndexes.Count == 0)
+                    {
+                        continue;
+                    }
+                    int entries = db.IndexEntryCount(index);
+                    Assert(entries == rows,
+                        "Cherry Studio index " + index.Name + " (" +
+                        table.Name + ") holds " + entries + " entries for " +
+                        rows + " rows");
+                }
+            }
+        }
+    }
+
+    private static CherryStudioTable CherryTable(
+        List<CherryStudioTable> tables, string name)
+    {
+        foreach (CherryStudioTable table in tables)
+        {
+            if (table.Name == name)
+            {
+                return table;
+            }
+        }
+        return null;
+    }
+
+    // Reads the basalt rows back and asserts every capability the server
+    // alignment promises: full capabilities, text+image modalities marked
+    // explicit, streaming on, reasoning tiers with defaultEffort max.
+    private static void AssertCherryRowAligned(string dbPath, string baseUrl,
+        string modelId)
+    {
+        using (var db = new CherryStudioDatabase(dbPath))
+        {
+            List<CherryStudioTable> tables = db.LoadTables(
+                "user_provider", "user_model");
+            CherryStudioTable providerTable = CherryTable(tables, "user_provider");
+            CherryStudioTable modelTable = CherryTable(tables, "user_model");
+            Assert(providerTable != null && modelTable != null,
+                "Cherry Studio tables load");
+
+            int nameIndex = db.ColumnIndex(providerTable, "name");
+            int endpointIndex = db.ColumnIndex(providerTable, "endpoint_configs");
+            CherryStudioRow provider = null;
+            foreach (CherryStudioRow row in db.Scan(providerTable))
+            {
+                string endpoint = row.Values.Count > endpointIndex
+                    ? Convert.ToString(row.Values[endpointIndex]) : "";
+                if (endpoint.Contains("127.0.0.1"))
+                {
+                    provider = row;
+                }
+            }
+            Assert(provider != null, "the basalt provider row exists");
+            string providerEndpoint = Convert.ToString(
+                provider.Values[endpointIndex]);
+            Assert(providerEndpoint.Contains(baseUrl),
+                "provider endpoint aligned to " + baseUrl + ": " +
+                providerEndpoint);
+            string apiKeys = Convert.ToString(provider.Values[
+                db.ColumnIndex(providerTable, "api_keys")]);
+            Assert(apiKeys.Contains("\"key\":\"local\""),
+                "provider api key written");
+
+            string providerId = Convert.ToString(provider.Values[
+                db.ColumnIndex(providerTable, "provider_id")]);
+            int idIndex = db.ColumnIndex(modelTable, "id");
+            int pidIndex = db.ColumnIndex(modelTable, "provider_id");
+            int capsIndex = db.ColumnIndex(modelTable, "capabilities");
+            int modesIndex = db.ColumnIndex(modelTable, "input_modalities");
+            int explicitIndex = db.ColumnIndex(modelTable,
+                "input_modalities_explicit");
+            int streamIndex = db.ColumnIndex(modelTable, "supports_streaming");
+            int reasoningIndex = db.ColumnIndex(modelTable, "reasoning");
+            int matched = 0;
+            foreach (CherryStudioRow row in db.Scan(modelTable))
+            {
+                if (!Convert.ToString(row.Values[pidIndex])
+                    .Equals(providerId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (!Convert.ToString(row.Values[idIndex])
+                    .EndsWith("::" + modelId))
+                {
+                    continue;
+                }
+                matched++;
+                string caps = Convert.ToString(row.Values[capsIndex]);
+                string modes = Convert.ToString(row.Values[modesIndex]);
+                Assert(caps.Contains("image-recognition") &&
+                    caps.Contains("function-call") &&
+                    caps.Contains("reasoning"),
+                    "model capabilities full: " + caps);
+                Assert(modes.Contains("image") && modes.Contains("text"),
+                    "model modalities text+image: " + modes);
+                Assert(Convert.ToInt64(row.Values[explicitIndex]) == 1L,
+                    "model modalities marked explicit");
+                Assert(Convert.ToInt64(row.Values[streamIndex]) == 1L,
+                    "model streaming on");
+                string reasoning = Convert.ToString(row.Values[reasoningIndex]);
+                Assert(reasoning.Contains("\"defaultEffort\":\"max\"") &&
+                    reasoning.Contains("xhigh"),
+                    "model reasoning aligned: " + reasoning);
+            }
+            Assert(matched == 1, "exactly one aligned model row (" + matched +
+                ")");
+        }
+    }
+
+    private static void AssertCherryRetargeted(string dbPath, string baseUrl)
+    {
+        using (var db = new CherryStudioDatabase(dbPath))
+        {
+            List<CherryStudioTable> tables = db.LoadTables("user_provider");
+            CherryStudioTable providerTable = CherryTable(tables, "user_provider");
+            Assert(providerTable != null, "user_provider loads");
+            int endpointIndex = db.ColumnIndex(providerTable, "endpoint_configs");
+            int found = 0;
+            foreach (CherryStudioRow row in db.Scan(providerTable))
+            {
+                string endpoint = Convert.ToString(row.Values[endpointIndex]);
+                if (endpoint.Contains("127.0.0.1"))
+                {
+                    found++;
+                    Assert(endpoint.Contains(baseUrl),
+                        "endpoint retargeted to " + baseUrl + ": " + endpoint);
+                }
+            }
+            Assert(found == 1, "still exactly one basalt provider (" + found +
+                ")");
+        }
     }
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll")]

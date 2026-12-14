@@ -35,3 +35,7 @@ Thumbs.db
 
 # Python virtualenv accidentally created locally
 .venv/
+
+# WAL runtime artifacts of the test fixture
+tests/fixtures/*.sqlite-wal
+tests/fixtures/*.sqlite-shm

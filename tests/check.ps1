@@ -1,6 +1,8 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+# The Cherry Studio runtime checks run against the committed mini database.
+$env:CHERRY_TEST_FIXTURE = Join-Path $PSScriptRoot 'fixtures\cherrystudio-mini.sqlite'
 $exe = Join-Path ([IO.Path]::GetTempPath()) ('basalt-check-' + [guid]::NewGuid().ToString('N') + '.exe')
 $sources = (Get-ChildItem (Join-Path $root 'src') -Filter '*.cs').FullName
 try {

@@ -15,7 +15,8 @@ namespace BasaltLauncher
     {
         DeepSeekHarness,
         Qoder,
-        WorkBuddy
+        WorkBuddy,
+        CherryStudio
     }
 
     internal sealed class AgentPresetInfo
@@ -101,6 +102,7 @@ namespace BasaltLauncher
             {
                 case AgentPresetKind.DeepSeekHarness: return "DeepSeek Harness";
                 case AgentPresetKind.Qoder: return "Qoder";
+                case AgentPresetKind.CherryStudio: return "Cherry Studio";
                 default: return "WorkBuddy";
             }
         }
@@ -130,6 +132,21 @@ namespace BasaltLauncher
                     info.Ready = info.Installed;
                     info.State = info.Installed ? "已安装" : "未安装";
                     info.Detail = info.Installed ? "打开并复制配置" : "请先安装软件";
+                    break;
+                }
+                case AgentPresetKind.CherryStudio:
+                {
+                    info.Installed = IsCherryStudioInstalled();
+                    bool hasBasalt;
+                    info.Ready = IsCherryStudioConfigured(out hasBasalt);
+                    info.HasBasalt = hasBasalt;
+                    info.State = info.Ready ? "已配置"
+                        : (hasBasalt ? "待更新" : "未配置");
+                    info.Detail = info.Ready
+                        ? "已指向本机 Basalt"
+                        : (hasBasalt
+                            ? "Basalt 模型端口或能力待更新"
+                            : "尚未写入 Basalt 模型");
                     break;
                 }
                 default:
@@ -169,6 +186,14 @@ namespace BasaltLauncher
         {
             try
             {
+                if (kind == AgentPresetKind.CherryStudio)
+                {
+                    // Cherry Studio speaks the server's OpenAI-compatible
+                    // protocol directly, so the model id must stay exactly
+                    // as the server reports it — no quantization-suffix
+                    // stripping here.
+                    return ConfigureCherryStudio(baseUrl, apiKey, model ?? "");
+                }
                 model = NormalizeModelForAgent(model);
                 switch (kind)
                 {
@@ -200,6 +225,8 @@ namespace BasaltLauncher
                         return UndoDsh();
                     case AgentPresetKind.WorkBuddy:
                         return UndoWorkBuddy();
+                    case AgentPresetKind.CherryStudio:
+                        return UndoCherryStudio();
                     default:
                         return new AgentPresetOutcome
                         {
@@ -257,6 +284,7 @@ namespace BasaltLauncher
             // legacy file is kept in step.
             RetargetWorkBuddy(WorkBuddyAiConfig(), oldPort, newPort);
             RetargetWorkBuddy(WorkBuddyLegacyConfig(), oldPort, newPort);
+            RetargetCherryStudio(oldPort, newPort);
         }
 
         private static void RetargetWorkBuddy(string file, int oldPort, int newPort)
@@ -1380,6 +1408,590 @@ namespace BasaltLauncher
             Backup(file);
             WriteUtf8(file, serializer.Serialize(kept));
             return true;
+        }
+
+        // ------------------------------------------------------------------
+        // Cherry Studio
+        // ------------------------------------------------------------------
+
+        // Cherry Studio keeps every provider and model in one SQLite
+        // database (WAL mode) inside its roaming data folder.
+        // CHERRYSTUDIO_DATA overrides that folder for the test suite, the
+        // same pattern WORKBUDDY_HOME / CODEX_HOME use.
+        private static string CherryStudioDataDir()
+        {
+            string configured =
+                Environment.GetEnvironmentVariable("CHERRYSTUDIO_DATA");
+            if (!string.IsNullOrWhiteSpace(configured))
+            {
+                return configured;
+            }
+            return Path.Combine(
+                Environment.GetFolderPath(
+                    Environment.SpecialFolder.ApplicationData),
+                "CherryStudio", "Data");
+        }
+
+        private static string CherryStudioDatabasePath()
+        {
+            return Path.Combine(CherryStudioDataDir(), "cherrystudio.sqlite");
+        }
+
+        private static bool IsCherryStudioInstalled()
+        {
+            return File.Exists(CherryStudioDatabasePath()) ||
+                Directory.Exists(CherryStudioDataDir()) ||
+                FindShortcut("Cherry Studio") != null;
+        }
+
+        // Pulls the first baseUrl out of an endpoint_configs JSON blob.
+        private static string CherryStudioBaseUrl(string endpointConfigs)
+        {
+            if (string.IsNullOrEmpty(endpointConfigs))
+            {
+                return "";
+            }
+            Match match = Regex.Match(endpointConfigs,
+                "\"baseUrl\"\\s*:\\s*\"([^\"]*)\"");
+            return match.Success ? match.Groups[1].Value : "";
+        }
+
+        private static bool CherryStudioProviderMatches(CherryStudioRow row,
+            CherryStudioTable table)
+        {
+            int nameIndex = table.Columns.IndexOf("name");
+            int endpointIndex = table.Columns.IndexOf("endpoint_configs");
+            string name = nameIndex >= 0 && row.Values.Count > nameIndex
+                ? row.Values[nameIndex] as string : null;
+            string endpoint = endpointIndex >= 0 &&
+                row.Values.Count > endpointIndex
+                ? row.Values[endpointIndex] as string : null;
+            if (string.Equals(name, "basalt",
+                StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return IsBasaltUrl(CherryStudioBaseUrl(endpoint));
+        }
+
+        private static string JsonString(string value)
+        {
+            return (value ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"");
+        }
+
+        // The reasoning control block mirrors the effort tiers every other
+        // client is aligned on (EffortTiersFor) with the top tier as the
+        // default, matching the WorkBuddy preset's promise.
+        private static string BuildCherryReasoningJson(string model)
+        {
+            string[] tiers = EffortTiersFor(model);
+            var values = new StringBuilder();
+            for (int i = 0; i < tiers.Length; i++)
+            {
+                if (i > 0)
+                {
+                    values.Append(",");
+                }
+                values.Append("\"").Append(tiers[i]).Append("\"");
+            }
+            string defaultValue = "\"" + DefaultReasoningEffort(model) + "\"";
+            return "{\"controls\":[{\"kind\":\"effort\",\"values\":[" +
+                values + "],\"default\":" + defaultValue +
+                "}],\"selectableEfforts\":[" + values +
+                "],\"defaultEffort\":" + defaultValue + "}";
+        }
+
+        private static string GroupFromModel(string model)
+        {
+            if (string.IsNullOrEmpty(model))
+            {
+                return null;
+            }
+            int dash = model.IndexOf('-');
+            return dash > 0 ? model.Substring(0, dash) : model;
+        }
+
+        private static bool IsCherryStudioConfigured(out bool hasBasalt)
+        {
+            hasBasalt = false;
+            string dbPath = CherryStudioDatabasePath();
+            if (!File.Exists(dbPath))
+            {
+                return false;
+            }
+            try
+            {
+                using (var db = new CherryStudioDatabase(dbPath))
+                {
+                    List<CherryStudioTable> tables = db.LoadTables(
+                        "user_provider", "user_model");
+                    CherryStudioTable providerTable = null;
+                    CherryStudioTable modelTable = null;
+                    foreach (CherryStudioTable table in tables)
+                    {
+                        if (table.Name == "user_provider")
+                        {
+                            providerTable = table;
+                        }
+                        if (table.Name == "user_model")
+                        {
+                            modelTable = table;
+                        }
+                    }
+                    if (providerTable == null || modelTable == null)
+                    {
+                        return false;
+                    }
+                    int pidIndex = db.ColumnIndex(providerTable, "provider_id");
+                    CherryStudioRow providerRow = null;
+                    foreach (CherryStudioRow row in db.Scan(providerTable))
+                    {
+                        if (CherryStudioProviderMatches(row, providerTable))
+                        {
+                            providerRow = row;
+                            break;
+                        }
+                    }
+                    if (providerRow == null)
+                    {
+                        return false;
+                    }
+                    hasBasalt = true;
+                    string providerId = Convert.ToString(
+                        providerRow.Values[pidIndex]);
+                    string url = CherryStudioBaseUrl(Convert.ToString(
+                        providerRow.Values[
+                            db.ColumnIndex(providerTable,
+                                "endpoint_configs")]));
+                    if (!IsCurrentBasaltUrl(url))
+                    {
+                        return false;
+                    }
+                    // The model row must carry every capability the console
+                    // promises: image recognition, function calling and
+                    // reasoning tiers, with an explicit text+image modality
+                    // set so auto-refresh cannot silently drop them.
+                    int mPid = db.ColumnIndex(modelTable, "provider_id");
+                    int mCaps = db.ColumnIndex(modelTable, "capabilities");
+                    int mModes = db.ColumnIndex(modelTable, "input_modalities");
+                    int mExplicit = db.ColumnIndex(modelTable,
+                        "input_modalities_explicit");
+                    int mReasoning = db.ColumnIndex(modelTable, "reasoning");
+                    foreach (CherryStudioRow row in db.Scan(modelTable))
+                    {
+                        if (row.Values.Count <= mPid ||
+                            !string.Equals(
+                                Convert.ToString(row.Values[mPid]),
+                                providerId, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+                        string caps = row.Values.Count > mCaps
+                            ? Convert.ToString(row.Values[mCaps]) : "";
+                        string modes = row.Values.Count > mModes
+                            ? Convert.ToString(row.Values[mModes]) : "";
+                        object explicitFlag = row.Values.Count > mExplicit
+                            ? row.Values[mExplicit] : null;
+                        string reasoning = row.Values.Count > mReasoning
+                            ? Convert.ToString(row.Values[mReasoning]) : "";
+                        if (caps.IndexOf("image-recognition") < 0 ||
+                            caps.IndexOf("function-call") < 0 ||
+                            caps.IndexOf("reasoning") < 0)
+                        {
+                            continue;
+                        }
+                        if (modes.IndexOf("image") < 0 ||
+                            modes.IndexOf("text") < 0)
+                        {
+                            continue;
+                        }
+                        bool explicitSet = explicitFlag is long &&
+                            (long)explicitFlag == 1L;
+                        bool reasoningSet =
+                            reasoning.IndexOf("defaultEffort") >= 0 &&
+                            reasoning.IndexOf("selectableEfforts") >= 0;
+                        if (explicitSet && reasoningSet)
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static AgentPresetOutcome ConfigureCherryStudio(
+            string baseUrl, string apiKey, string model)
+        {
+            if (!IsCherryStudioInstalled())
+            {
+                return NotInstalled("Cherry Studio");
+            }
+            string dbPath = CherryStudioDatabasePath();
+            if (!File.Exists(dbPath))
+            {
+                return new AgentPresetOutcome
+                {
+                    Applied = false,
+                    Message = "还没有找到 Cherry Studio 的数据文件，请先启动一次 Cherry Studio，再运行一键配置。"
+                };
+            }
+            if (string.IsNullOrWhiteSpace(baseUrl))
+            {
+                return new AgentPresetOutcome
+                {
+                    Applied = false,
+                    Message = "缺少 Basalt 接口地址，未修改。"
+                };
+            }
+
+            // Back the database (and its WAL) up before the first write —
+            // the same guarantee the file-based presets get from Backup().
+            Backup(dbPath);
+            string walPath = dbPath + "-wal";
+            if (File.Exists(walPath))
+            {
+                Backup(walPath);
+            }
+
+            using (var db = new CherryStudioDatabase(dbPath))
+            {
+                List<CherryStudioTable> tables = db.LoadTables(
+                    "user_provider", "user_model");
+                CherryStudioTable providerTable = null;
+                CherryStudioTable modelTable = null;
+                foreach (CherryStudioTable table in tables)
+                {
+                    if (table.Name == "user_provider")
+                    {
+                        providerTable = table;
+                    }
+                    if (table.Name == "user_model")
+                    {
+                        modelTable = table;
+                    }
+                }
+                if (providerTable == null || modelTable == null)
+                {
+                    return new AgentPresetOutcome
+                    {
+                        Applied = false,
+                        Message = "Cherry Studio 数据库结构异常，未修改。"
+                    };
+                }
+
+                long now = DateTimeOffset.Now.ToUnixTimeMilliseconds();
+
+                // Provider row: refresh the connection in place. Identity
+                // fields (provider_id, created_at, order_key) survive; the
+                // endpoint, key and enabled state are rewritten.
+                CherryStudioRow providerRow = null;
+                foreach (CherryStudioRow row in db.Scan(providerTable))
+                {
+                    if (CherryStudioProviderMatches(row, providerTable))
+                    {
+                        providerRow = row;
+                        break;
+                    }
+                }
+                int pPid = db.ColumnIndex(providerTable, "provider_id");
+                int pPreset = db.ColumnIndex(providerTable,
+                    "preset_provider_id");
+                int pLogo = db.ColumnIndex(providerTable, "logo_key");
+                int pSettings = db.ColumnIndex(providerTable,
+                    "provider_settings");
+                int pOrder = db.ColumnIndex(providerTable, "order_key");
+                int pCreated = db.ColumnIndex(providerTable, "created_at");
+                string providerId = providerRow != null
+                    ? Convert.ToString(providerRow.Values[pPid])
+                    : Guid.NewGuid().ToString();
+                var providerValues = new List<object>();
+                providerValues.Add(providerId);
+                providerValues.Add(providerRow != null
+                    ? providerRow.Values[pPreset] : null);
+                providerValues.Add("basalt");
+                providerValues.Add(providerRow != null
+                    ? providerRow.Values[pLogo] : null);
+                providerValues.Add(
+                    "{\"openai-chat-completions\":{\"baseUrl\":\"" +
+                    JsonString(baseUrl) + "\"}}");
+                providerValues.Add("openai-chat-completions");
+                providerValues.Add(
+                    "[{\"id\":\"" + Guid.NewGuid().ToString() +
+                    "\",\"key\":\"" + JsonString(apiKey) +
+                    "\",\"isEnabled\":true}]");
+                providerValues.Add("{\"type\":\"api-key\"}");
+                providerValues.Add(providerRow != null
+                    ? providerRow.Values[pSettings] : null);
+                providerValues.Add(1L);
+                providerValues.Add(providerRow != null
+                    ? providerRow.Values[pOrder] : "Zz");
+                providerValues.Add(providerRow != null
+                    ? providerRow.Values[pCreated] : now);
+                providerValues.Add(now);
+                if (providerRow != null)
+                {
+                    db.UpdateRow(providerTable, providerRow.RowId,
+                        providerValues);
+                }
+                else
+                {
+                    db.InsertRow(providerTable, providerValues);
+                }
+
+                // Model row: full capability set, explicit text+image
+                // modalities, reasoning tiers aligned with the server.
+                string modelRowId = providerId + "::" + model;
+                int mId = db.ColumnIndex(modelTable, "id");
+                int mPid = db.ColumnIndex(modelTable, "provider_id");
+                int mModelId = db.ColumnIndex(modelTable, "model_id");
+                int mPresetModel = db.ColumnIndex(modelTable,
+                    "preset_model_id");
+                int mName = db.ColumnIndex(modelTable, "name");
+                int mDesc = db.ColumnIndex(modelTable, "description");
+                int mGroup = db.ColumnIndex(modelTable, "group");
+                int mOutModes = db.ColumnIndex(modelTable,
+                    "output_modalities");
+                int mContext = db.ColumnIndex(modelTable, "context_window");
+                int mMaxIn = db.ColumnIndex(modelTable, "max_input_tokens");
+                int mMaxOut = db.ColumnIndex(modelTable, "max_output_tokens");
+                int mParams = db.ColumnIndex(modelTable, "parameters");
+                int mPricing = db.ColumnIndex(modelTable, "pricing");
+                int mHidden = db.ColumnIndex(modelTable, "is_hidden");
+                int mDeprecated = db.ColumnIndex(modelTable, "is_deprecated");
+                int mOrder = db.ColumnIndex(modelTable, "order_key");
+                int mNotes = db.ColumnIndex(modelTable, "notes");
+                int mCreated = db.ColumnIndex(modelTable, "created_at");
+                int mCustom = db.ColumnIndex(modelTable, "custom_parameters");
+
+                CherryStudioRow modelRow = null;
+                foreach (CherryStudioRow row in db.Scan(modelTable))
+                {
+                    if (row.Values.Count <= mPid ||
+                        !string.Equals(Convert.ToString(row.Values[mPid]),
+                            providerId, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    string rowModelId = row.Values.Count > mModelId
+                        ? Convert.ToString(row.Values[mModelId]) : "";
+                    string rowId = row.Values.Count > mId
+                        ? Convert.ToString(row.Values[mId]) : "";
+                    if (string.Equals(rowModelId, model,
+                            StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(rowId, modelRowId,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        modelRow = row;
+                        break;
+                    }
+                }
+                var modelValues = new List<object>();
+                modelValues.Add(modelRowId);
+                modelValues.Add(providerId);
+                modelValues.Add(model);
+                modelValues.Add(modelRow != null
+                    ? modelRow.Values[mPresetModel] : null);
+                modelValues.Add(modelRow != null &&
+                    modelRow.Values[mName] != null
+                    ? modelRow.Values[mName] : model);
+                modelValues.Add(modelRow != null
+                    ? modelRow.Values[mDesc] : null);
+                modelValues.Add(modelRow != null &&
+                    modelRow.Values[mGroup] != null
+                    ? modelRow.Values[mGroup] : GroupFromModel(model));
+                modelValues.Add(
+                    "[\"reasoning\",\"function-call\",\"image-recognition\"]");
+                modelValues.Add("[\"text\",\"image\"]");
+                modelValues.Add(modelRow != null
+                    ? modelRow.Values[mOutModes] : null);
+                modelValues.Add("[\"openai-chat-completions\"]");
+                modelValues.Add(modelRow != null
+                    ? modelRow.Values[mContext] : null);
+                modelValues.Add(modelRow != null
+                    ? modelRow.Values[mMaxIn] : null);
+                modelValues.Add(modelRow != null
+                    ? modelRow.Values[mMaxOut] : null);
+                modelValues.Add(1L);
+                modelValues.Add(BuildCherryReasoningJson(model));
+                modelValues.Add(modelRow != null
+                    ? modelRow.Values[mParams] : null);
+                modelValues.Add(modelRow != null
+                    ? modelRow.Values[mPricing] : null);
+                modelValues.Add(1L);
+                modelValues.Add(modelRow != null
+                    ? modelRow.Values[mHidden] : 0L);
+                modelValues.Add(modelRow != null
+                    ? modelRow.Values[mDeprecated] : 0L);
+                modelValues.Add(modelRow != null
+                    ? modelRow.Values[mOrder] : "a0");
+                modelValues.Add(modelRow != null
+                    ? modelRow.Values[mNotes] : null);
+                modelValues.Add(modelRow != null
+                    ? modelRow.Values[mCreated] : now);
+                modelValues.Add(now);
+                modelValues.Add(1L);
+                modelValues.Add(modelRow != null
+                    ? modelRow.Values[mCustom] : null);
+                if (modelRow != null)
+                {
+                    db.UpdateRow(modelTable, modelRow.RowId, modelValues);
+                }
+                else
+                {
+                    db.InsertRow(modelTable, modelValues);
+                }
+                db.Save();
+
+                return new AgentPresetOutcome
+                {
+                    Applied = true,
+                    Message = "Cherry Studio 已配置：图片识别、思考已开启，默认最高思考等级；重启软件后生效。"
+                };
+            }
+        }
+
+        private static AgentPresetOutcome UndoCherryStudio()
+        {
+            string dbPath = CherryStudioDatabasePath();
+            if (!File.Exists(dbPath))
+            {
+                return new AgentPresetOutcome
+                {
+                    Applied = false,
+                    Message = "没有找到 Cherry Studio 配置，未做修改。"
+                };
+            }
+            using (var db = new CherryStudioDatabase(dbPath))
+            {
+                List<CherryStudioTable> tables = db.LoadTables(
+                    "user_provider", "user_model");
+                CherryStudioTable providerTable = null;
+                CherryStudioTable modelTable = null;
+                foreach (CherryStudioTable table in tables)
+                {
+                    if (table.Name == "user_provider")
+                    {
+                        providerTable = table;
+                    }
+                    if (table.Name == "user_model")
+                    {
+                        modelTable = table;
+                    }
+                }
+                if (providerTable == null || modelTable == null)
+                {
+                    return new AgentPresetOutcome
+                    {
+                        Applied = false,
+                        Message = "Cherry Studio 数据库结构异常，未做修改。"
+                    };
+                }
+                CherryStudioRow providerRow = null;
+                foreach (CherryStudioRow row in db.Scan(providerTable))
+                {
+                    if (CherryStudioProviderMatches(row, providerTable))
+                    {
+                        providerRow = row;
+                        break;
+                    }
+                }
+                if (providerRow == null)
+                {
+                    return new AgentPresetOutcome
+                    {
+                        Applied = false,
+                        Message = "当前没有可取消的 Basalt 模型。"
+                    };
+                }
+                string providerId = Convert.ToString(providerRow.Values[
+                    db.ColumnIndex(providerTable, "provider_id")]);
+                int mPid = db.ColumnIndex(modelTable, "provider_id");
+                var doomed = new List<CherryStudioRow>();
+                foreach (CherryStudioRow row in db.Scan(modelTable))
+                {
+                    if (row.Values.Count > mPid &&
+                        string.Equals(Convert.ToString(row.Values[mPid]),
+                            providerId, StringComparison.Ordinal))
+                    {
+                        doomed.Add(row);
+                    }
+                }
+                foreach (CherryStudioRow row in doomed)
+                {
+                    db.DeleteRow(modelTable, row.RowId);
+                }
+                db.DeleteRow(providerTable, providerRow.RowId);
+                db.Save();
+                return new AgentPresetOutcome
+                {
+                    Applied = true,
+                    Message = "已取消接入，重启软件后生效。"
+                };
+            }
+        }
+
+        private static void RetargetCherryStudio(int oldPort, int newPort)
+        {
+            string dbPath = CherryStudioDatabasePath();
+            if (!File.Exists(dbPath))
+            {
+                return;
+            }
+            try
+            {
+                using (var db = new CherryStudioDatabase(dbPath))
+                {
+                    List<CherryStudioTable> tables =
+                        db.LoadTables("user_provider");
+                    if (tables.Count == 0)
+                    {
+                        return;
+                    }
+                    CherryStudioTable providerTable = tables[0];
+                    int pEndpoint = db.ColumnIndex(providerTable,
+                        "endpoint_configs");
+                    int pUpdated = db.ColumnIndex(providerTable, "updated_at");
+                    bool changed = false;
+                    long now = DateTimeOffset.Now.ToUnixTimeMilliseconds();
+                    foreach (CherryStudioRow row in db.Scan(providerTable))
+                    {
+                        if (!CherryStudioProviderMatches(row, providerTable))
+                        {
+                            continue;
+                        }
+                        string endpoint = row.Values.Count > pEndpoint
+                            ? Convert.ToString(row.Values[pEndpoint]) : "";
+                        string url = CherryStudioBaseUrl(endpoint);
+                        if (LocalBasaltPort(url) != oldPort)
+                        {
+                            continue;
+                        }
+                        string newUrl = Regex.Replace(url,
+                            ":" + oldPort + "(?![0-9])",
+                            ":" + newPort);
+                        List<object> values =
+                            new List<object>(row.Values);
+                        values[pEndpoint] = endpoint.Replace(url, newUrl);
+                        values[pUpdated] = now;
+                        db.UpdateRow(providerTable, row.RowId, values);
+                        changed = true;
+                    }
+                    if (changed)
+                    {
+                        db.Save();
+                    }
+                }
+            }
+            catch
+            {
+                // Cherry Studio's config is optional; never block the
+                // service start because of it.
+            }
         }
         private static string YamlScalar(string value)
         {

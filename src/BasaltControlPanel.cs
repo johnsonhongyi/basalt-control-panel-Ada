@@ -7438,12 +7438,14 @@ namespace BasaltLauncher
             presetTitle.Text = "一键接入";
             Controls.Add(presetTitle);
 
-            // Three cards: the second row holds the clients whose config
-            // files the console can write directly (WorkBuddy writes
-            // ~/.workbuddy-ai/models.json).
+            // Four cards: the second row holds the clients whose config
+            // the console can write directly (WorkBuddy writes
+            // ~/.workbuddy-ai/models.json; Cherry Studio edits its SQLite
+            // database in place).
             AddPresetCard(AgentPresetKind.DeepSeekHarness, "DeepSeek Harness", 20, 212, 202);
             AddPresetCard(AgentPresetKind.WorkBuddy, "WorkBuddy", 248, 212, 202);
             AddPresetCard(AgentPresetKind.Qoder, "Qoder", 20, 298, 212);
+            AddPresetCard(AgentPresetKind.CherryStudio, "Cherry Studio", 248, 298, 202);
 
             var note = new Label();
             note.AutoSize = false;
