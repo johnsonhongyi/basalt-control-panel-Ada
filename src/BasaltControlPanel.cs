@@ -716,9 +716,6 @@ namespace BasaltLauncher
             base.OnLoad(e);
             mainLayoutReady = true;
             ApplyResponsiveLayout();
-            // The size the window opens at is the user's minimum size. It can
-            // grow freely, but cannot be dragged smaller than this snapshot.
-            MinimumSize = Size;
         }
 
         protected override void OnResize(EventArgs e)

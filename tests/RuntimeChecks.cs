@@ -2063,7 +2063,14 @@ internal static class RuntimeChecks
         adaptive.MaxRunning = 4;
         Assert(EngineTuningForm.MatchPreset(adaptive, false, false) == -1,
             "a different max running no longer claims the preset identity");
+        Assert(EngineTuningForm.BestNearGoal(adaptive, false, false) == 0,
+            "one hand-tuned value away still names the preset as a near match");
         adaptive.MaxRunning = 1;
+        adaptive.VramReserveMib = 32;
+        adaptive.Kv = "int8";
+        adaptive.KvResidentTokens = 99999;
+        Assert(EngineTuningForm.BestNearGoal(adaptive, false, false) == -1,
+            "a genuinely custom mix claims no preset at all");
         adaptive.Kv = "int8";
         adaptive.KvResidentTokens = 32768;
         adaptive.Spec = 8;
@@ -2073,6 +2080,9 @@ internal static class RuntimeChecks
         adaptive.RamReserveMib = 4096;
         Assert(EngineTuningForm.MatchPreset(adaptive, true, false) == 1,
             "the reasoning preset values are recognised too");
+        adaptive.VramReserveMib = 512 - 64;
+        Assert(EngineTuningForm.BestNearGoal(adaptive, true, false) == 1,
+            "the user's real case: reasoning-shaped config with one tweaked reserve is a near match");
 
         string writableTemp = RuntimeEnvironment.EnsureWritableTemp();
         Assert(RuntimeEnvironment.IsWritableDirectory(writableTemp),

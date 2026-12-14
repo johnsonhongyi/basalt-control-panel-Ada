@@ -3346,9 +3346,29 @@ namespace BasaltLauncher
                     return;
                 }
             }
-            // No preset matches the loaded values. Show the live values so the
-            // user can always see what the engine will actually run with —
-            // including max running, which every preset forces back to 1.
+            // No preset matches the loaded values EXACTLY. A config with one
+            // or two hand-tuned values (vram reserve 32 instead of 256, a
+            // custom CPU share, …) still is that preset for every practical
+            // purpose: name the closest one, keep it as the adaptive goal so
+            // switching the CPU tier re-applies it without a re-pick, and
+            // say plainly that values differ slightly.
+            int nearGoal = BestNearGoal(tuning, supportsPrefill,
+                supportsPrefillCpuShare);
+            if (nearGoal >= 0)
+            {
+                TuningPreset near = BuildPreset(nearGoal, 0);
+                presetIndex = nearGoal;
+                presetSelect.Text = near.Name + UiLanguage.T("（接近）", " (near)");
+                presetHintLabel.Text = UiLanguage.T(
+                    "当前配置接近「" + near.Name + "」，仅个别值微调；切换 CPU 档位将按该方案重算。",
+                    "Live values closely match " + near.Name +
+                    "; switching the CPU tier re-applies that plan.")
+                    + powerNote + LiveValueNote(effectiveMaxRunning);
+                return;
+            }
+            // Genuinely custom. Show the live values so the user can always
+            // see what the engine will actually run with — including max
+            // running, which every preset forces back to 1.
             presetHintLabel.Text = UiLanguage.T(
                 "下方为当前生效参数（自定义）；可直接修改，或选方案一键套用。",
                 "Below are the live values (custom); edit directly or pick a preset.")
@@ -3373,22 +3393,90 @@ namespace BasaltLauncher
             {
                 return false;
             }
+            int compared;
+            return CountPresetMatches(tuning, goal, power, effectiveMaxRunning,
+                supportsPrefill, supportsPrefillCpuShare, out compared) == compared;
+        }
+
+        /// <summary>
+        /// How many of the preset's identity knobs the configuration agrees
+        /// with at the given goal x power, and how many were compared. The
+        /// near-match view needs the count, not just the boolean: a config
+        /// with two hand-tuned values (e.g. vram reserve 32 instead of 256)
+        /// still IS the performance preset for every practical purpose, and
+        /// the strict equality used to hide that from the user.
+        /// </summary>
+        internal static int CountPresetMatches(EngineTuning tuning, int goal,
+            int power, int effectiveMaxRunning, bool supportsPrefill,
+            bool supportsPrefillCpuShare, out int compared)
+        {
             TuningPreset p = BuildPreset(goal, power);
             int resident = tuning.KvResidentAuto ? -1 : tuning.KvResidentTokens;
-            return string.Equals(tuning.Kv, p.Kv, StringComparison.OrdinalIgnoreCase) &&
-                resident == p.ResidentCells &&
-                tuning.Spec == p.Spec && tuning.SuffixDraft == p.SuffixDraft &&
-                tuning.VramReserveMib == p.VramReserveMib &&
-                tuning.RamReserveMib == p.RamReserveMib &&
-                tuning.AdaptSwaps == p.AdaptSwaps &&
-                string.Equals(tuning.PleIo ?? "direct", p.PleIo ?? "direct",
-                    StringComparison.OrdinalIgnoreCase) &&
-                (!supportsPrefill ||
-                    string.Equals(NormalizePrefill(tuning.Prefill),
-                        NormalizePrefill(p.Prefill), StringComparison.OrdinalIgnoreCase)) &&
-                (!supportsPrefillCpuShare ||
-                    tuning.PrefillCpuSharePercent == p.CpuShare100W) &&
-                effectiveMaxRunning == p.MaxRunning;
+            compared = 0;
+            int matched = 0;
+            if (string.Equals(tuning.Kv, p.Kv, StringComparison.OrdinalIgnoreCase)) matched++;
+            compared++;
+            if (resident == p.ResidentCells) matched++;
+            compared++;
+            if (tuning.Spec == p.Spec && tuning.SuffixDraft == p.SuffixDraft) matched++;
+            compared++;
+            if (tuning.VramReserveMib == p.VramReserveMib) matched++;
+            compared++;
+            if (tuning.RamReserveMib == p.RamReserveMib) matched++;
+            compared++;
+            if (tuning.AdaptSwaps == p.AdaptSwaps) matched++;
+            compared++;
+            if (string.Equals(tuning.PleIo ?? "direct", p.PleIo ?? "direct",
+                    StringComparison.OrdinalIgnoreCase)) matched++;
+            compared++;
+            if (supportsPrefill)
+            {
+                compared++;
+                if (string.Equals(NormalizePrefill(tuning.Prefill),
+                        NormalizePrefill(p.Prefill), StringComparison.OrdinalIgnoreCase)) matched++;
+            }
+            if (supportsPrefillCpuShare)
+            {
+                compared++;
+                if (tuning.PrefillCpuSharePercent == p.CpuShare100W) matched++;
+            }
+            if (effectiveMaxRunning == p.MaxRunning) matched++;
+            compared++;
+            return matched;
+        }
+
+        /// <summary>
+        /// The goal whose preset the configuration comes closest to, when at
+        /// most two of its knobs differ (the power tier is chosen freely: the
+        /// best tier scores). Returns -1 when even the closest preset differs
+        /// in more than two values — that is genuinely custom, and claiming a
+        /// preset there would be a lie.
+        /// </summary>
+        internal static int BestNearGoal(EngineTuning tuning, bool supportsPrefill,
+            bool supportsPrefillCpuShare)
+        {
+            int effectiveMaxRunning = Math.Max(1, Math.Min(tuning.MaxRunningLimit,
+                tuning.MaxRunning));
+            int bestGoal = -1;
+            int bestScore = -1;
+            int compared = 0;
+            for (int goal = 0; goal < 3; goal++)
+            {
+                int goalBest = -1;
+                for (int power = 0; power < 4; power++)
+                {
+                    int score = CountPresetMatches(tuning, goal, power,
+                        effectiveMaxRunning, supportsPrefill,
+                        supportsPrefillCpuShare, out compared);
+                    if (score > goalBest) goalBest = score;
+                }
+                if (goalBest > bestScore)
+                {
+                    bestScore = goalBest;
+                    bestGoal = goal;
+                }
+            }
+            return bestScore >= compared - 2 ? bestGoal : -1;
         }
 
         /// <summary>
@@ -4098,6 +4186,14 @@ namespace BasaltLauncher
             int goal = presetTouched ? presetIndex
                 : EngineTuningForm.MatchPreset(AdaptiveTuningSnapshot(),
                     supportsPrefill, supportsPrefillCpuShare);
+            if (goal < 0 && !presetTouched)
+            {
+                // Even an approximate match names the plan better than the
+                // placeholder; the advanced tab keeps it dormant until the
+                // user actually picks something there.
+                goal = EngineTuningForm.BestNearGoal(AdaptiveTuningSnapshot(),
+                    supportsPrefill, supportsPrefillCpuShare);
+            }
             int power = presetTouched
                 ? cpuPowerIndex
                 : (PowerPlan.ActiveTier() >= 0 ? PowerPlan.ActiveTier() : cpuPowerIndex);

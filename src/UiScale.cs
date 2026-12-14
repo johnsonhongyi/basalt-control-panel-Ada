@@ -288,6 +288,13 @@ namespace BasaltLauncher
             applyingScale = true;
             try
             {
+                // Drop the window's minimum-size floor for the duration of a
+                // rescale. A stale MinimumSize (snapshotted at the old scale)
+                // would clamp the freshly computed smaller ClientSize right
+                // back up — the form could never shrink onto a smaller
+                // monitor or a remote-desktop session. The owning form
+                // reinstalls a scale-correct floor from its resize handler.
+                MinimumSize = Size.Empty;
                 if (sizeChanged)
                 {
                     RescaleControls(scale);
@@ -355,6 +362,14 @@ namespace BasaltLauncher
                 ResumeLayout(true);
                 DisposeFonts(previousFonts);
             }
+            // Reinstall the minimum-size floor at the NEW scale: the window
+            // may be dragged no smaller than the design size as it is
+            // currently rendered. (The old code snapshotted MinimumSize =
+            // Size once when the window opened, so after a DPI change,
+            // resolution switch or remote-desktop reconnect the stale huge
+            // floor clamped the freshly shrunk window — the "huge, unusable
+            // window" report.)
+            MinimumSize = SizeFromClientSize(designSize);
             Invalidate(true);
             OnUiScaleApplied();
         }
