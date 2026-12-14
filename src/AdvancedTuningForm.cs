@@ -194,6 +194,21 @@ namespace BasaltLauncher
         public int PresetGoal = -1;
         public int PresetPower = -1;
 
+        // True once the user actually picked the goal or the power tier on
+        // the guided tab. The adaptive alignment seeds PresetGoal from the
+        // parent's live configuration, which must NOT count as an explicit
+        // pick: without this flag an OK on another page would re-apply the
+        // preset, switch the Windows power plan and overwrite the user's
+        // manual advanced tweaks.
+        public bool GuidedPicked;
+        // The goal caption control of the guided page, refreshed on OK so the
+        // adaptive alignment is visible on screen, not just in the field.
+        private SetupSelect presetGoalSelect;
+        // The constructor-seeded goal: -1 means the parent had no aligned
+        // goal, in which case an untouched guided tab stays dormant.
+        private readonly int presetGoalSeeded;
+        private readonly bool presetPowerSeeded;
+
         // True once a lever on the memory-optimisation page was moved by the
         // user (typed into a field or filled by "一键优化"). The parent reads
         // it to mirror the page's values back onto the main tuning card.
@@ -238,7 +253,9 @@ namespace BasaltLauncher
             // Seed the guided tab from the parent's live alignment so its
             // dropdowns open on the current goal/power instead of a placeholder.
             PresetGoal = presetGoal;
+            presetGoalSeeded = presetGoal;
             PresetPower = presetPower;
+            presetPowerSeeded = presetPower >= 0;
             // Speculative decoding guidance reads the live verification
             // window, the model's context ceiling and the KV-residency state
             // so the tips reflect reality, not a hard-coded default. Spec -1
@@ -545,6 +562,23 @@ namespace BasaltLauncher
                 if (memoryDiskTouched)
                 {
                     ConversationCacheDiskMibValue = MemoryDiskTierMib;
+                }
+                // When the user never picked anything on the guided tab, the
+                // alignment the parent handed over stays dormant: the parent
+                // keeps its own adaptive goal and must not be re-applied on
+                // top of the advanced values edited here (otherwise an OK on
+                // another page would silently overwrite manual tweaks and
+                // flip the Windows power plan).
+                if (!GuidedPicked)
+                {
+                    PresetGoal = -1;
+                }
+                if (PresetGoal >= 0 && presetGoalSelect != null)
+                {
+                    string[] goalLabels = EngineTuningForm.PresetLabels();
+                    presetGoalSelect.Text = PresetGoal < goalLabels.Length
+                        ? goalLabels[PresetGoal]
+                        : UiLanguage.T("当前设置", "Current settings");
                 }
                 DialogResult = DialogResult.OK;
                 Close();
@@ -1027,17 +1061,19 @@ namespace BasaltLauncher
             string goalText = PresetGoal >= 0 && PresetGoal < goals.Length
                 ? goals[PresetGoal]
                 : UiLanguage.T("当前设置", "Current settings");
-            AddRow(page, 0, 2, UiLanguage.T("优化目标", "Goal"),
+            presetGoalSelect = AddRow(page, 0, 2, UiLanguage.T("优化目标", "Goal"),
                 UiLanguage.T("性能 / 推理 / 均衡", "Speed / quality / balanced"),
                 goals, PresetGoal, goalText, delegate(int index)
                 {
                     PresetGoal = index;
+                    GuidedPicked = true;
                 });
 
             AddRow(page, 1, 2, UiLanguage.T("CPU 功耗", "CPU power"),
                 powerDetail, powers, power, null, delegate(int index)
                 {
                     PresetPower = index;
+                    GuidedPicked = true;
                 });
         }
 

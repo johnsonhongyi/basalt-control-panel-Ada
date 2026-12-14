@@ -2035,6 +2035,45 @@ internal static class RuntimeChecks
         }
         Assert(refusedUpstream, "an upstream Blackwell package is refused before download");
 
+        // Adaptive preset matching: the guided goal must be recognised from
+        // the loaded configuration even when the user never picked one this
+        // session (the bug: switching the CPU tier then never re-applied the
+        // strategy until the goal was re-picked).
+        var adaptive = new EngineTuning
+        {
+            Kv = "k8v4",
+            KvResidentAuto = false,
+            KvResidentTokens = 20480,
+            Spec = -1,
+            SuffixDraft = 0,
+            Prefill = "auto",
+            VramReserveMib = 256,
+            RamReserveMib = 2048,
+            AdaptSwaps = 96,
+            PleIo = "direct",
+            ResidentExperts = true,
+            MaxRunning = 1,
+            MaxRunningLimit = 64,
+            SupportsPrefillCpuShare = false
+        };
+        Assert(EngineTuningForm.MatchPreset(adaptive, false, false) == 0 &&
+            EngineTuningForm.MatchPreset(adaptive, false, false) ==
+                EngineTuningForm.MatchPreset(adaptive, false, false),
+            "a balanced-config clone is recognised as its preset goal");
+        adaptive.MaxRunning = 4;
+        Assert(EngineTuningForm.MatchPreset(adaptive, false, false) == -1,
+            "a different max running no longer claims the preset identity");
+        adaptive.MaxRunning = 1;
+        adaptive.Kv = "int8";
+        adaptive.KvResidentTokens = 32768;
+        adaptive.Spec = 8;
+        adaptive.SuffixDraft = 3;
+        adaptive.Prefill = "16384";
+        adaptive.VramReserveMib = 512;
+        adaptive.RamReserveMib = 4096;
+        Assert(EngineTuningForm.MatchPreset(adaptive, true, false) == 1,
+            "the reasoning preset values are recognised too");
+
         string writableTemp = RuntimeEnvironment.EnsureWritableTemp();
         Assert(RuntimeEnvironment.IsWritableDirectory(writableTemp),
             "the launcher always has a writable TEMP: " + writableTemp);
@@ -2729,10 +2768,11 @@ internal static class RuntimeChecks
             Assert(presetSelect.Text.Length > 0,
                 "Goal dropdown always carries a label on open");
 
-            var build = typeof(EngineTuningForm).GetMethod("BuildPreset", flags);
+            var build = typeof(EngineTuningForm).GetMethod("BuildPreset",
+                System.Reflection.BindingFlags.Static | flags);
             for (int goal = 0; goal < 3; goal++)
             {
-                var preset = build.Invoke(form, new object[] { goal, 1 });
+                var preset = build.Invoke(null, new object[] { goal, 1 });
                 var type = preset.GetType();
                 int context = (int)type.GetField("ContextTokens").GetValue(preset);
                 string ple = (string)type.GetField("PleIo").GetValue(preset);
@@ -3735,19 +3775,20 @@ internal static class RuntimeChecks
         {
             var flags = System.Reflection.BindingFlags.Instance |
                 System.Reflection.BindingFlags.NonPublic;
-            var build = typeof(EngineTuningForm).GetMethod("BuildPreset", flags);
-            var preset = build.Invoke(form, new object[] { 1, 1 });
+            var build = typeof(EngineTuningForm).GetMethod("BuildPreset",
+                System.Reflection.BindingFlags.Static | flags);
+            var preset = build.Invoke(null, new object[] { 1, 1 });
             var type = preset.GetType();
             Assert(string.Equals((string)type.GetField("ReasoningEffort").GetValue(preset),
                 "high", StringComparison.OrdinalIgnoreCase),
                 "Max-reasoning preset sets reasoning-effort=high");
             Assert((int)type.GetField("ThinkingLoopTokens").GetValue(preset) == 256,
                 "Max-reasoning preset caps the thinking loop at 256");
-            var perf = build.Invoke(form, new object[] { 0, 1 });
+            var perf = build.Invoke(null, new object[] { 0, 1 });
             Assert((int)type.GetField("ThinkingLoopTokens").GetValue(perf) == -1 &&
                 string.IsNullOrEmpty((string)type.GetField("ReasoningEffort").GetValue(perf)),
                 "Max-performance preset leaves the thinking knobs to the template");
-            var bal = build.Invoke(form, new object[] { 2, 1 });
+            var bal = build.Invoke(null, new object[] { 2, 1 });
             Assert((int)type.GetField("ThinkingLoopTokens").GetValue(bal) == -1 &&
                 string.IsNullOrEmpty((string)type.GetField("ReasoningEffort").GetValue(bal)),
                 "Balanced preset leaves the thinking knobs to the template");

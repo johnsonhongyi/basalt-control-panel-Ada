@@ -2203,6 +2203,10 @@ namespace BasaltLauncher
         private readonly string modelPath;
         private readonly string modelAlias;
         private readonly Action ensureConfigs;
+        // The configuration this dialog opened with, kept so OpenAdvanced can
+        // detect the adaptive goal for the guided tab (presetTouched alone
+        // lost it whenever the user never re-picked the goal).
+        private EngineTuning lastTuning;
         private readonly BasaltModelInfo modelInfo;
         private readonly bool supportsSpec;
         private readonly bool supportsPrefill;
@@ -2776,6 +2780,7 @@ namespace BasaltLauncher
             save.Click += delegate { SaveAndClose(); };
             Controls.Add(save);
 
+            lastTuning = tuning;
             ReflectLoadedPreset(tuning);
             SyncButtonBackgrounds(this);
             UiLanguage.Apply(this);
@@ -3213,7 +3218,7 @@ namespace BasaltLauncher
             return tokens.ToString(CultureInfo.InvariantCulture);
         }
 
-        private TuningPreset BuildPreset(int goal, int power)
+        internal static TuningPreset BuildPreset(int goal, int power)
         {
             var p = new TuningPreset();
             p.CpuShare100W = CpuShareByTier(goal)[Math.Max(0, Math.Min(3, power))];
@@ -3351,31 +3356,83 @@ namespace BasaltLauncher
         }
 
         /// <summary>
-        /// A short suffix for the custom-config hint that names the value the
-        /// engine will actually run. Max running is the knob the user most
-        /// often adjusts and most often loses to a preset, so it is the one
-        /// value quoted here.
+        /// True when the loaded configuration fully agrees with the given
+        /// goal x power preset on every knob the guided card owns. The match
+        /// ignores max running (each preset pins it to 1, so a config with a
+        /// higher concurrency never agrees and the goal used to stay hidden
+        /// until the user re-picked it), and skips the prefill and the CPU
+        /// share when the model does not expose them — the presets differ
+        /// there but the engine would not honour it, so agreement on the
+        /// other eight knobs is what "adaptive" has to look like.
         /// </summary>
-        private string LiveValueNote(int effectiveMaxRunning)
+        public static bool TuningMatchesPreset(EngineTuning tuning, int goal,
+            int power, int effectiveMaxRunning, bool supportsPrefill,
+            bool supportsPrefillCpuShare)
         {
-            if (maxRunningLimit <= 1) return "";
-            return " · " + UiLanguage.T(
-                "当前最大并发 " + effectiveMaxRunning + "，保存后引擎按此值运行",
-                "Current max running " + effectiveMaxRunning +
-                "; the engine runs with it after Save");
+            if (tuning == null || goal < 0 || goal > 2 || power < 0 || power > 3)
+            {
+                return false;
+            }
+            TuningPreset p = BuildPreset(goal, power);
+            int resident = tuning.KvResidentAuto ? -1 : tuning.KvResidentTokens;
+            return string.Equals(tuning.Kv, p.Kv, StringComparison.OrdinalIgnoreCase) &&
+                resident == p.ResidentCells &&
+                tuning.Spec == p.Spec && tuning.SuffixDraft == p.SuffixDraft &&
+                tuning.VramReserveMib == p.VramReserveMib &&
+                tuning.RamReserveMib == p.RamReserveMib &&
+                tuning.AdaptSwaps == p.AdaptSwaps &&
+                string.Equals(tuning.PleIo ?? "direct", p.PleIo ?? "direct",
+                    StringComparison.OrdinalIgnoreCase) &&
+                (!supportsPrefill ||
+                    string.Equals(NormalizePrefill(tuning.Prefill),
+                        NormalizePrefill(p.Prefill), StringComparison.OrdinalIgnoreCase)) &&
+                (!supportsPrefillCpuShare ||
+                    tuning.PrefillCpuSharePercent == p.CpuShare100W) &&
+                effectiveMaxRunning == p.MaxRunning;
         }
 
-        private void ApplyPreset()
+        /// <summary>
+        /// The goal x power preset the loaded configuration agrees with,
+        /// or -1 when nothing matches. Shared by the guided header and the
+        /// advanced dialog's guided tab so both always show the same
+        /// adaptive goal — the bug this fixes was the advanced tab falling
+        /// back to the placeholder "当前设置" while the main dialog
+        /// recognised the preset, so switching the CPU tier there never
+        /// re-applied the goal until the user picked the goal again.
+        /// </summary>
+        internal static int MatchPreset(EngineTuning tuning, bool supportsPrefill,
+            bool supportsPrefillCpuShare)
         {
-            if (presetIndex < 0)
+            // Max running is part of the identity of a preset too: every
+            // guided preset pins it to 1. Without this comparison a config
+            // saved with a different concurrency would "match" the preset
+            // and the next ApplyPreset would silently drop it.
+            int effectiveMaxRunning = Math.Max(1, Math.Min(tuning.MaxRunningLimit,
+                tuning.MaxRunning));
+            for (int goal = 0; goal < 3; goal++)
             {
-                presetHintLabel.Text = UiLanguage.T(
-                    "请先选①优化目标，再选②CPU 功耗档位。",
-                    "Pick ① goal, then ② CPU power tier.");
-                return;
+                for (int power = 0; power < 4; power++)
+                {
+                    if (!TuningMatchesPreset(tuning, goal, power, effectiveMaxRunning,
+                            supportsPrefill, supportsPrefillCpuShare))
+                    {
+                        continue;
+                    }
+                    return goal;
+                }
             }
-            TuningPreset p = BuildPreset(presetIndex, cpuPowerIndex);
+            return -1;
+        }
 
+        /// <summary>
+        /// Pushes the given goal x power preset into the live dialog state
+        /// (every guided knob plus the max-running field) without touching
+        /// presetIndex/presetTouched: the caller decides when the preset
+        /// becomes the user's official choice. Shared by ApplyPreset and by
+        /// the advanced dialog's OK path so the two can never diverge.
+        /// </summary>
+        private void SyncFromPreset(TuningPreset p)
+        {
             int kv = IndexOf(kvValues, p.Kv);
             if (kv < 0) kv = 0;
             kvIndex = kv;
@@ -3391,9 +3448,6 @@ namespace BasaltLauncher
             // A preset carries the thinking knobs the goal implies: the
             // quality goal raises reasoning effort and caps the thinking
             // loop. Only the knobs the installed engine exposes are touched.
-            // The dropdown's candidate list may be empty when the dialog was
-            // built without the reasoning card; the value still applies and
-            // SaveAndClose reads it back.
             if (supportsReasoningEffort &&
                 !string.IsNullOrEmpty(p.ReasoningEffort) &&
                 EngineTuning.IsReasoningEffortChoice(p.ReasoningEffort))
@@ -3423,21 +3477,16 @@ namespace BasaltLauncher
                     }
                 }
             }
-
-            kvSelect.Text = KvLabel(kvIndex);
             residentSelect.Text = ResidentDisplayLabel(residentIndex);
             specSelect.Text = SpecLabel(specIndex);
             prefillSelect.Text = PrefillLabel(prefillIndex);
             vramInput.Text = p.VramReserveMib.ToString(CultureInfo.InvariantCulture);
             ramInput.Text = p.RamReserveMib.ToString(CultureInfo.InvariantCulture);
             LastRamReserveMib = p.RamReserveMib;
-            int presetMaxRunning = Math.Max(1, Math.Min(maxRunningLimit, p.MaxRunning));
-            bool maxRunningOverridden = maxRunningLimit > 1 &&
-                initialMaxRunning != presetMaxRunning;
-            maxRunningInput.Text = presetMaxRunning.ToString(CultureInfo.InvariantCulture);
+            maxRunningInput.Text = Math.Max(1, Math.Min(maxRunningLimit,
+                p.MaxRunning)).ToString(CultureInfo.InvariantCulture);
             prefillCpuShareInput.Text = supportsPrefillCpuShare
                 ? p.CpuShare100W.ToString(CultureInfo.InvariantCulture) : "";
-
             UpdateKvResidentUi();
             UpdatePrefillDetail();
             GpuInfo.LongContextMode = p.LongContext;
@@ -3453,6 +3502,91 @@ namespace BasaltLauncher
                     : FormatTokens(p.ContextTokens);
             presetHintLabel.Text = p.Name + " · " + UiLanguage.T("上下文", "Context") +
                 " " + ctxName + " · " + p.Hint;
+        }
+
+        private int ReadIntSafe(SetupInput input)
+        {
+            int parsed;
+            return input != null && int.TryParse(input.Text, out parsed) ? parsed : -1;
+        }
+
+        /// <summary>
+        /// The live dialog state as an EngineTuning snapshot, so the adaptive
+        /// preset match always sees what is on screen right now (the user may
+        /// have edited fields since the dialog opened, or applied a preset
+        /// earlier in this session). Fields that cannot be parsed back out of
+        /// the controls keep their loaded value.
+        /// </summary>
+        private EngineTuning AdaptiveTuningSnapshot()
+        {
+            var snapshot = new EngineTuning();
+            EngineTuning source = lastTuning ?? new EngineTuning();
+            snapshot.SupportsPrefillCpuShare = source.SupportsPrefillCpuShare;
+            snapshot.MaxRunningLimit = maxRunningLimit;
+            snapshot.Kv = kvIndex >= 0 && kvIndex < kvValues.Length
+                ? kvValues[kvIndex] : source.Kv;
+            snapshot.KvResidentAuto = residentIndex == 0;
+            snapshot.KvResidentTokens = residentIndex == 0 ? 0
+                : residentValues[Math.Max(0, Math.Min(
+                    residentValues.Length - 1, residentIndex))];
+            snapshot.Spec = specValues[Math.Max(0, Math.Min(
+                specValues.Length - 1, specIndex))];
+            snapshot.SuffixDraft = suffixValues[Math.Max(0, Math.Min(
+                suffixValues.Length - 1, specIndex))];
+            snapshot.Prefill = prefillIndex >= 0 && prefillIndex < prefillValues.Length
+                ? prefillValues[prefillIndex] : source.Prefill;
+            int parsed;
+            snapshot.MaxRunning = int.TryParse(maxRunningInput != null
+                    ? maxRunningInput.Text : null, out parsed)
+                ? Math.Max(1, Math.Min(maxRunningLimit, parsed))
+                : source.MaxRunning;
+            snapshot.VramReserveMib = ReadIntSafe(vramInput);
+            if (snapshot.VramReserveMib < 0) snapshot.VramReserveMib = source.VramReserveMib;
+            snapshot.RamReserveMib = ReadIntSafe(ramInput);
+            if (snapshot.RamReserveMib < 0) snapshot.RamReserveMib = source.RamReserveMib;
+            snapshot.AdaptSwaps = adaptSwaps;
+            snapshot.PleIo = pleIo;
+            snapshot.ResidentExperts = residentExperts;
+            if (supportsPrefillCpuShare)
+            {
+                snapshot.PrefillCpuSharePercent = ReadIntSafe(prefillCpuShareInput);
+                if (snapshot.PrefillCpuSharePercent < 0)
+                {
+                    snapshot.PrefillCpuSharePercent = source.PrefillCpuSharePercent;
+                }
+            }
+            return snapshot;
+        }
+
+        /// <summary>
+        /// A short suffix for the custom-config hint that names the value the
+        /// engine will actually run. Max running is the knob the user most
+        /// often adjusts and most often loses to a preset, so it is the one
+        /// value quoted here.
+        /// </summary>
+        private string LiveValueNote(int effectiveMaxRunning)
+        {
+            if (maxRunningLimit <= 1) return "";
+            return " · " + UiLanguage.T(
+                "当前最大并发 " + effectiveMaxRunning + "，保存后引擎按此值运行",
+                "Current max running " + effectiveMaxRunning +
+                "; the engine runs with it after Save");
+        }
+
+        private void ApplyPreset()
+        {
+            if (presetIndex < 0)
+            {
+                presetHintLabel.Text = UiLanguage.T(
+                    "请先选①优化目标，再选②CPU 功耗档位。",
+                    "Pick ① goal, then ② CPU power tier.");
+                return;
+            }
+            TuningPreset p = BuildPreset(presetIndex, cpuPowerIndex);
+            int presetMaxRunning = Math.Max(1, Math.Min(maxRunningLimit, p.MaxRunning));
+            bool maxRunningOverridden = maxRunningLimit > 1 &&
+                initialMaxRunning != presetMaxRunning;
+            SyncFromPreset(p);
             if (maxRunningOverridden)
             {
                 // Every guided preset pins max-running to 1. If the loaded
@@ -3955,7 +4089,15 @@ namespace BasaltLauncher
             }
             // Hand the guided tab the live alignment so its "引导方案" dropdowns
             // open on the current goal/power instead of a blank placeholder.
-            int goal = presetTouched ? presetIndex : -1;
+            // The goal is the ADAPTIVE one: whenever the loaded configuration
+            // agrees with a preset, show that goal even if the user never
+            // picked one this session. The old value was presetTouched-only,
+            // so the guided tab fell back to "当前设置" while the main dialog
+            // recognised the same config — and switching the CPU tier there
+            // never re-applied the goal until the user picked the goal again.
+            int goal = presetTouched ? presetIndex
+                : EngineTuningForm.MatchPreset(AdaptiveTuningSnapshot(),
+                    supportsPrefill, supportsPrefillCpuShare);
             int power = presetTouched
                 ? cpuPowerIndex
                 : (PowerPlan.ActiveTier() >= 0 ? PowerPlan.ActiveTier() : cpuPowerIndex);
@@ -4033,6 +4175,7 @@ namespace BasaltLauncher
                         presetSelect.Text = PresetLabels()[presetIndex];
                         cpuPowerSelect.Text = CpuPowerLabel(cpuPowerIndex);
                         ApplyPreset();
+                        lastTuning = AdaptiveTuningSnapshot();
                         ApplyPowerPlanOnly();
                     }
                 }
