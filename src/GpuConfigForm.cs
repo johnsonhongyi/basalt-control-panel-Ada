@@ -33,6 +33,7 @@ namespace BasaltLauncher
         private readonly List<GpuRow> rows = new List<GpuRow>();
         private readonly List<FlatButton> roleButtons = new List<FlatButton>();
         private readonly Label status;
+        private readonly Label subtitle;
         private readonly FlatButton save;
         private readonly FlatButton cancel;
         private readonly FlatButton auto;
@@ -45,21 +46,31 @@ namespace BasaltLauncher
         private readonly bool multiAllowed;
         private int mainIndex = -1;
         private int peerIndex = -1;
+        private bool automaticMode;
 
         internal bool SuppressRoleConfirmation { get; set; }
         internal int MainCardIndex { get { return mainIndex; } }
         internal int PeerCardIndex { get { return peerIndex; } }
+        public bool IsAutomaticMode { get { return automaticMode; } }
         public List<int> SelectedCards { get; private set; }
         public List<string> SelectedUuids { get; private set; }
 
         public GpuConfigForm(IList<GpuReading> detected, IList<int> selected,
             BasaltModelInfo modelInfo)
-            : this(detected, selected, modelInfo, null)
+            : this(detected, selected, modelInfo, null,
+                  selected == null || selected.Count == 0)
         {
         }
 
         public GpuConfigForm(IList<GpuReading> detected, IList<int> selected,
             BasaltModelInfo modelInfo, GpuDeviceView deviceView)
+            : this(detected, selected, modelInfo, deviceView,
+                  selected == null || selected.Count == 0)
+        {
+        }
+
+        public GpuConfigForm(IList<GpuReading> detected, IList<int> selected,
+            BasaltModelInfo modelInfo, GpuDeviceView deviceView, bool automatic)
         {
             info = modelInfo;
             if (detected != null)
@@ -81,6 +92,7 @@ namespace BasaltLauncher
             selectionLimit = GpuInfo.SelectionLimit(info);
             showMulti = gpus.Count > 1;
             multiAllowed = selectionLimit >= 2;
+            automaticMode = automatic || selected == null || selected.Count == 0;
             SelectedCards = new List<int>();
             SelectedUuids = new List<string>();
 
@@ -124,7 +136,7 @@ namespace BasaltLauncher
             title.Text = UiLanguage.T("多显卡配置", "Multi-GPU");
             Controls.Add(title);
 
-            var subtitle = new Label();
+            subtitle = new Label();
             subtitle.AutoSize = false;
             subtitle.Location = new Point(22, 41);
             subtitle.Size = new Size(476, 18);
@@ -144,7 +156,9 @@ namespace BasaltLauncher
 
             auto = AddSmallButton(this, UiLanguage.T("自动选择", "Auto"), 396, 16, 104);
             auto.TabStop = true;
-            auto.Enabled = showMulti && VisibleMainCount() > 0;
+            auto.SelectedBack = Color.FromArgb(44, 94, 146);
+            auto.SelectedFore = Color.FromArgb(244, 249, 255);
+            auto.Enabled = VisibleMainCount() > 0;
             auto.Click += delegate { SelectAutomatic(); };
 
             rowHost = new Panel();
@@ -268,7 +282,7 @@ namespace BasaltLauncher
                 Close();
             };
 
-            if (selected == null || selected.Count == 0)
+            if (automaticMode)
             {
                 SelectAutomatic();
             }
@@ -308,9 +322,13 @@ namespace BasaltLauncher
             }
             if (gpus.Count == 1 && view.Visible.Count == 1)
             {
-                return UiLanguage.T(
-                    "单卡模式：本卡固定主卡；第二槽位预留，保存前会验证",
-                    "Single GPU: this card is main; the peer slot is reserved and checked before saving.");
+                return automaticMode
+                    ? UiLanguage.T(
+                        "单卡默认自动选择；可点击主卡切换为手动指定，保存前会验证",
+                        "Single GPU defaults to auto; click Main to pin manually. Checked before saving.")
+                    : UiLanguage.T(
+                        "手动指定模式：已手动固定此卡为主卡；可点“自动选择”恢复自动",
+                        "Manual mode: pinned as main; click Auto to restore automatic selection.");
             }
             if (!multiAllowed)
             {
@@ -327,8 +345,11 @@ namespace BasaltLauncher
                 return UiLanguage.T("当前 CUDA 环境只露出 1 张卡；副卡不可用",
                     "This CUDA environment exposes one card; peer mode is unavailable.");
             }
-            return UiLanguage.T("主卡调度，副卡参与 peer 推理；保存前验证角色",
-                "Main schedules, peer assists; roles are checked before saving.");
+            return automaticMode
+                ? UiLanguage.T("自动选择模式：按架构自动分配主副卡；点击角色可切换为手动指定",
+                    "Auto mode: roles follow GPU architecture; click a role to choose manually.")
+                : UiLanguage.T("手动指定模式：主卡调度，副卡参与 peer 推理；保存前验证角色",
+                    "Manual mode: main schedules, peer assists; roles are checked before saving.");
         }
 
         private int VisibleMainCount()
@@ -374,6 +395,7 @@ namespace BasaltLauncher
 
         private void SelectAutomatic()
         {
+            automaticMode = true;
             List<GpuReading> visible = new List<GpuReading>();
             foreach (GpuReading gpu in gpus)
             {
@@ -415,7 +437,16 @@ namespace BasaltLauncher
 
         private void ChooseMain(int rowIndex)
         {
-            if (!UsableMain(rowIndex) || rowIndex == mainIndex) return;
+            if (!UsableMain(rowIndex)) return;
+            if (rowIndex == mainIndex)
+            {
+                if (automaticMode)
+                {
+                    automaticMode = false;
+                    RefreshRoles();
+                }
+                return;
+            }
             if (rowIndex == peerIndex)
             {
                 int oldMain = mainIndex;
@@ -429,6 +460,7 @@ namespace BasaltLauncher
                     mainIndex = rowIndex;
                     peerIndex = -1;
                 }
+                automaticMode = false;
                 RefreshRoles();
                 return;
             }
@@ -439,6 +471,7 @@ namespace BasaltLauncher
             {
                 mainIndex = rowIndex;
                 peerIndex = -1;
+                automaticMode = false;
                 RefreshRoles();
                 return;
             }
@@ -458,13 +491,22 @@ namespace BasaltLauncher
             }
             mainIndex = rowIndex;
             peerIndex = newPeer;
+            automaticMode = false;
             RefreshRoles();
         }
 
         private void ChoosePeer(int rowIndex)
         {
             if (!multiAllowed || !UsablePeer(rowIndex)) return;
-            if (rowIndex == peerIndex) return;
+            if (rowIndex == peerIndex)
+            {
+                if (automaticMode)
+                {
+                    automaticMode = false;
+                    RefreshRoles();
+                }
+                return;
+            }
             if (rowIndex == mainIndex)
             {
                 if (peerIndex < 0 || !UsableMain(peerIndex))
@@ -476,6 +518,7 @@ namespace BasaltLauncher
                 int oldMain = mainIndex;
                 mainIndex = peerIndex;
                 peerIndex = oldMain;
+                automaticMode = false;
                 RefreshRoles();
                 return;
             }
@@ -497,6 +540,7 @@ namespace BasaltLauncher
                 }
             }
             peerIndex = rowIndex;
+            automaticMode = false;
             RefreshRoles();
         }
 
@@ -505,6 +549,7 @@ namespace BasaltLauncher
             if (rowIndex == peerIndex)
             {
                 peerIndex = -1;
+                automaticMode = false;
                 RefreshRoles();
                 return;
             }
@@ -530,6 +575,7 @@ namespace BasaltLauncher
             {
                 peerIndex = -1;
             }
+            automaticMode = false;
             RefreshRoles();
         }
 
@@ -682,6 +728,10 @@ namespace BasaltLauncher
                     : UiLanguage.T("停用此卡", "Stop this card");
             }
 
+            if (subtitle != null)
+            {
+                subtitle.Text = SubtitleText();
+            }
             if (status != null)
             {
                 status.Text = StatusText();
@@ -695,7 +745,8 @@ namespace BasaltLauncher
             }
             if (auto != null)
             {
-                auto.Enabled = showMulti && VisibleMainCount() > 0;
+                auto.Enabled = VisibleMainCount() > 0;
+                auto.Selected = automaticMode && mainIndex >= 0;
             }
             UpdateScrollRange();
         }
@@ -708,8 +759,8 @@ namespace BasaltLauncher
             }
             if (GpuInfo.TierOf(gpus[rowIndex]) == GpuInfo.GpuTier.Unsupported)
             {
-                return UiLanguage.T("架构不兼容：需要 Ada (sm_89) 或更高",
-                    "Incompatible: Ada (sm_89) or newer required");
+                return UiLanguage.T("架构不支持：需要 Turing (sm_7.5) 或更高",
+                    "Unsupported architecture: Turing (sm_7.5) or newer required");
             }
             return UiLanguage.T("不可作为主卡", "Cannot be main");
         }
@@ -733,11 +784,14 @@ namespace BasaltLauncher
 
         private string DetailText(GpuReading gpu)
         {
+            string arch = GpuInfo.ArchitectureLabel(gpu);
             string text = GpuInfo.FormatGiB(gpu.MemoryTotalMib) +
                 (gpu.ComputeCapability > 0
                     ? " · sm_" + gpu.ComputeCapability.ToString("0.0") +
-                      " (" + GpuInfo.ArchitectureLabel(gpu) + ")"
-                    : " · " + GpuInfo.ArchitectureLabel(gpu));
+                      (arch.StartsWith("sm_", StringComparison.OrdinalIgnoreCase)
+                          ? ""
+                          : " (" + arch + ")")
+                    : " · " + arch);
             if (!view.Contains(gpu))
             {
                 text += UiLanguage.T(" · 环境不可见", " · not visible");
@@ -781,8 +835,8 @@ namespace BasaltLauncher
                     return UiLanguage.T("当前模型没有可用的推理显卡。",
                         "This model has no usable inference GPU.");
                 }
-                return UiLanguage.T("没有可用的主卡：需要 Ada (sm_89) 或更高架构。",
-                    "No usable main GPU: Ada (sm_89) or newer is required.");
+                return UiLanguage.T("没有可用的主卡：请检查驱动或显卡架构兼容性。",
+                    "No usable main GPU: check the driver or GPU architecture.");
             }
 
             string plan = UiLanguage.T("主卡 GPU ", "Main GPU ") +
@@ -810,6 +864,9 @@ namespace BasaltLauncher
             {
                 plan += UiLanguage.T(" · 环境值有未知项", " · unknown CUDA entry");
             }
+            plan += automaticMode
+                ? UiLanguage.T(" · 自动选择", " · auto")
+                : UiLanguage.T(" · 手动指定", " · manual");
             return plan;
         }
 
@@ -896,6 +953,26 @@ namespace BasaltLauncher
         {
             int rowIndex = IndexOfGpu(gpuIndex);
             return rowIndex < 0 ? "" : DetailText(gpus[rowIndex]);
+        }
+
+        internal bool AutoEnabledForTest()
+        {
+            return auto != null && auto.Enabled;
+        }
+
+        internal bool AutoSelectedForTest()
+        {
+            return auto != null && auto.Selected;
+        }
+
+        internal string SubtitleTextForTest()
+        {
+            return subtitle != null ? subtitle.Text : "";
+        }
+
+        internal void TriggerAutoForTest()
+        {
+            SelectAutomatic();
         }
 
         internal bool KeyboardNavigationReady()

@@ -271,22 +271,17 @@ namespace BasaltLauncher
                 return UiLanguage.T("算力未知", "capability unknown");
             }
             if (IsBlackwell(gpu)) return "Blackwell";
+            if (gpu.ComputeCapability >= 9.0) return "Hopper";
             if (IsAda(gpu)) return "Ada";
+            if (gpu.ComputeCapability >= 8.0) return "Ampere";
+            if (gpu.ComputeCapability >= 7.5) return "Turing";
             return "sm_" + gpu.ComputeCapability.ToString("0.0",
                 CultureInfo.InvariantCulture);
         }
 
         internal static bool CanBeMain(GpuReading gpu)
         {
-            GpuTier tier = TierOf(gpu);
-            if (tier == GpuTier.Supported)
-            {
-                return true;
-            }
-            // An unknown capability (an older driver that does not print
-            // compute_cap) is not rejected here: the engine preflight is the
-            // authority. A known pre-Ada card cannot be the main card.
-            return tier == GpuTier.Unverified && gpu.ComputeCapability < 0;
+            return TierOf(gpu) != GpuTier.Unsupported;
         }
 
         internal static bool CanBePeer(GpuReading gpu, BasaltModelInfo info)

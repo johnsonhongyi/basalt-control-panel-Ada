@@ -2277,15 +2277,18 @@ namespace BasaltLauncher
             }
 
             List<int> dialogSelection = current;
+            bool dialogAuto = (gpuCardPreference == null || gpuCardPreference.Count == 0) &&
+                (gpuCardUuidPreference == null || gpuCardUuidPreference.Count == 0);
 #if BASALT_GPU_SIMULATION
             if (gpus.Count >= 2)
             {
                 dialogSelection = new List<int> { gpus[0].Index, gpus[1].Index };
+                dialogAuto = false;
             }
 #endif
             while (true)
             {
-                using (var dialog = new GpuConfigForm(gpus, dialogSelection, info, view))
+                using (var dialog = new GpuConfigForm(gpus, dialogSelection, info, view, dialogAuto))
                 {
                     if (dialog.ShowDialog(this) != DialogResult.OK)
                     {
@@ -2321,6 +2324,7 @@ namespace BasaltLauncher
                             UiLanguage.T("显卡不可见", "GPU not visible"),
                             MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         dialogSelection = proposed;
+                        dialogAuto = dialog.IsAutomaticMode;
                         continue;
                     }
 
@@ -2355,13 +2359,22 @@ namespace BasaltLauncher
                             UiLanguage.T("显卡配置验证失败", "GPU validation failed"),
                             MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         dialogSelection = proposed;
+                        dialogAuto = dialog.IsAutomaticMode;
                         continue;
                     }
 
                     List<int> previous = gpuCardPreference;
                     List<string> previousUuids = gpuCardUuidPreference;
-                    gpuCardPreference = proposed;
-                    gpuCardUuidPreference = proposedUuids;
+                    if (dialog.IsAutomaticMode)
+                    {
+                        gpuCardPreference = null;
+                        gpuCardUuidPreference = null;
+                    }
+                    else
+                    {
+                        gpuCardPreference = proposed;
+                        gpuCardUuidPreference = proposedUuids;
+                    }
                     if (!SavePreferences())
                     {
                         gpuCardPreference = previous;
@@ -2371,9 +2384,13 @@ namespace BasaltLauncher
                         footerLabel.ForeColor = Color.FromArgb(240, 151, 151);
                         return;
                     }
-                    footerLabel.Text = UiLanguage.T(
-                        "多卡配置已验证并保存" + (running ? " · 重启服务后生效" : ""),
-                        "Multi-GPU settings validated and saved" + (running ? " · restart to apply" : ""));
+                    footerLabel.Text = dialog.IsAutomaticMode
+                        ? UiLanguage.T(
+                            "已恢复自动选择显卡并验证保存" + (running ? " · 重启服务后生效" : ""),
+                            "Automatic GPU selection verified and saved" + (running ? " · restart to apply" : ""))
+                        : UiLanguage.T(
+                            "多卡配置已验证并保存" + (running ? " · 重启服务后生效" : ""),
+                            "Multi-GPU settings validated and saved" + (running ? " · restart to apply" : ""));
                     footerLabel.ForeColor = Color.FromArgb(201, 161, 96);
 
                     if (running)
@@ -2764,7 +2781,7 @@ namespace BasaltLauncher
                         all.Contains("main card") || all.Contains("ada") ||
                         all.Contains("architecture"))
                     {
-                        hint = "主卡架构与当前引擎构建不匹配：Basalt-Ada 需要 sm_89（Ada），上游构建需要 Blackwell (sm_120)";
+                        hint = "主卡架构与当前引擎构建不匹配：Basalt-Ada 需要 sm_89（Ada），上游构建需要 Blackwell (sm_120)；20 系 Turing (sm_75) 请使用 Strata 引擎或专用构建";
                     }
                     else if (all.Contains("visible") || all.Contains("cuda") ||
                         all.Contains("no gpu") || all.Contains("device") ||

@@ -1909,6 +1909,69 @@ internal static class RuntimeChecks
             Assert(adaDialog.DetailTextForTest(0).Contains("Ada"),
                 "the Ada card row names its architecture: " +
                 adaDialog.DetailTextForTest(0));
+            Assert(adaDialog.IsAutomaticMode && adaDialog.AutoEnabledForTest() &&
+                adaDialog.AutoSelectedForTest(),
+                "single-GPU dialog defaults to automatic selection with Auto enabled");
+            Assert(adaDialog.SubtitleTextForTest().Contains("自动选择") &&
+                !adaDialog.SubtitleTextForTest().Contains("固定主卡"),
+                "single-GPU subtitle reflects automatic default instead of hardcoded lock: " +
+                adaDialog.SubtitleTextForTest());
+            adaDialog.ActivateRole(0, "main");
+            Assert(!adaDialog.IsAutomaticMode && !adaDialog.AutoSelectedForTest() &&
+                adaDialog.StatusTextForTest().Contains("手动指定"),
+                "clicking Main on single GPU switches to manual mode: " +
+                adaDialog.StatusTextForTest());
+            adaDialog.TriggerAutoForTest();
+            Assert(adaDialog.IsAutomaticMode && adaDialog.AutoSelectedForTest() &&
+                adaDialog.StatusTextForTest().Contains("自动选择"),
+                "triggering Auto on single GPU restores automatic mode: " +
+                adaDialog.StatusTextForTest());
+        }
+
+        using (var multiAutoDialog = new GpuConfigForm(dialogGpus, null,
+                   new BasaltModelInfo { Valid = true, Architecture = "qwen4exp" }))
+        {
+            multiAutoDialog.SuppressRoleConfirmation = true;
+            Assert(multiAutoDialog.IsAutomaticMode && multiAutoDialog.AutoSelectedForTest(),
+                "multi-GPU dialog with empty saved selection starts in automatic mode");
+            multiAutoDialog.ActivateRole(1, "main");
+            Assert(!multiAutoDialog.IsAutomaticMode && !multiAutoDialog.AutoSelectedForTest(),
+                "changing a GPU role switches multi-GPU dialog to manual mode");
+            multiAutoDialog.TriggerAutoForTest();
+            Assert(multiAutoDialog.IsAutomaticMode && multiAutoDialog.AutoSelectedForTest(),
+                "triggering Auto restores automatic mode for multi-GPU");
+        }
+
+        var turingAndAmpere = new List<GpuReading>
+        {
+            new GpuReading
+            {
+                Index = 0, TaskManagerIndex = 0, Uuid = "GPU-2070",
+                Name = "NVIDIA GeForce RTX 2070 with Max-Q Design",
+                MemoryTotalMib = 8192, ComputeCapability = 7.5
+            },
+            new GpuReading
+            {
+                Index = 1, TaskManagerIndex = 1, Uuid = "GPU-3080",
+                Name = "NVIDIA GeForce RTX 3080",
+                MemoryTotalMib = 10240, ComputeCapability = 8.6
+            }
+        };
+        Assert(GpuInfo.CanBeMain(turingAndAmpere[0]) &&
+            GpuInfo.ArchitectureLabel(turingAndAmpere[0]) == "Turing" &&
+            GpuInfo.CanBeMain(turingAndAmpere[1]) &&
+            GpuInfo.ArchitectureLabel(turingAndAmpere[1]) == "Ampere",
+            "Turing sm_75 and Ampere sm_86 are selectable and labeled cleanly");
+        using (var legacyDialog = new GpuConfigForm(turingAndAmpere, null,
+                   new BasaltModelInfo { Valid = true, Architecture = "qwen4exp" }))
+        {
+            Assert(legacyDialog.BuildSelection().Count >= 1 &&
+                legacyDialog.DetailTextForTest(0).Contains("sm_7.5 (Turing)") &&
+                !legacyDialog.DetailTextForTest(0).Contains("sm_7.5 (sm_"),
+                "Turing detail renders cleanly without duplicate sm_ parentheses: " +
+                legacyDialog.DetailTextForTest(0));
+            Assert(legacyDialog.LayoutProblems().Count == 0,
+                "Turing/Ampere GPU dialog stays unclipped");
         }
 
         var mixed = new List<GpuReading>
