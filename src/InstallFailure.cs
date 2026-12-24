@@ -210,7 +210,7 @@ namespace BasaltLauncher
                 case InstallFailureKind.CorruptEnvironment:
                     return "Python 环境缺少必要文件，需要修复";
                 case InstallFailureKind.MissingFiles:
-                    return "运行目录缺少 requirements.txt";
+                    return "运行目录缺少依赖清单（requirements.txt / pyproject.toml）";
                 case InstallFailureKind.ImportValidation:
                     return "导入检查没有通过";
                 case InstallFailureKind.CudaLoad:

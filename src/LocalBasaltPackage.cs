@@ -97,9 +97,11 @@ namespace BasaltLauncher
                 string root = Path.Combine(staging, RootPrefix.Replace('/', Path.DirectorySeparatorChar));
                 if (!File.Exists(Path.Combine(root, "bin", "basalt.exe")) ||
                     !Directory.Exists(Path.Combine(root, "serve")) ||
-                    !File.Exists(Path.Combine(root, "requirements.txt")))
+                    !RuntimeEnvironment.HasDependencyManifest(root))
                 {
-                    throw new InvalidDataException("压缩包缺少 bin\\basalt.exe、serve 或 requirements.txt。");
+                    throw new InvalidDataException(
+                        "压缩包缺少 bin\\basalt.exe、serve 或依赖清单" +
+                        "（requirements.txt / pyproject.toml）。");
                 }
 
                 string name = RootPrefix.Length == 0
@@ -180,11 +182,19 @@ namespace BasaltLauncher
                         string name = Normalize(entry.FullName);
                         string serve = string.IsNullOrWhiteSpace(prefix)
                             ? "serve/" : prefix + "/serve/";
-                        string requirements = string.IsNullOrWhiteSpace(prefix)
-                            ? "requirements.txt" : prefix + "/requirements.txt";
                         if (name.StartsWith(serve, StringComparison.OrdinalIgnoreCase))
                             hasServe = true;
-                        if (string.Equals(name, requirements, StringComparison.OrdinalIgnoreCase))
+                        // v0.10.0 ships pyproject.toml (+ uv.lock) instead of
+                        // requirements.txt; either manifest makes the package
+                        // usable.
+                        if (string.Equals(name,
+                                string.IsNullOrWhiteSpace(prefix)
+                                    ? "requirements.txt" : prefix + "/requirements.txt",
+                                StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(name,
+                                string.IsNullOrWhiteSpace(prefix)
+                                    ? "pyproject.toml" : prefix + "/pyproject.toml",
+                                StringComparison.OrdinalIgnoreCase))
                             hasRequirements = true;
                     }
                     if (!hasServe || !hasRequirements) return null;

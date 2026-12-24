@@ -192,7 +192,15 @@ namespace BasaltLauncher
 
         internal static string ManagedDirectory(string root, string requirements)
         {
-            string prefix = "v1-" + Hash(requirements).Substring(0, 16);
+            // The key is the manifest identity, not a file path: a v0.10.0
+            // package ships pyproject.toml + uv.lock instead of
+            // requirements.txt, and hashing the manifest content keeps the
+            // same engine on the same runtime directory across both layouts.
+            string package = string.IsNullOrWhiteSpace(requirements)
+                ? root : Path.GetDirectoryName(requirements);
+            string key = ManifestKey(package);
+            if (string.IsNullOrEmpty(key)) key = HashText("");
+            string prefix = "v1-" + key.Substring(0, 16);
             string selector = Path.Combine(root, Selector);
             if (File.Exists(selector))
             {
@@ -218,6 +226,253 @@ namespace BasaltLauncher
             return Path.Combine(package, "requirements.txt");
         }
 
+        // -----------------------------------------------------------------
+        // Dependency manifests. v0.7.x shipped a requirements.txt; v0.10.0
+        // switched to pyproject.toml + uv.lock. Everything that used to look
+        // for requirements.txt now goes through these helpers so both the
+        // old and the new package install the same way.
+        // -----------------------------------------------------------------
+
+        /// <summary>
+        /// Finds the dependency manifest of a package directory: either a
+        /// requirements.txt or a pyproject.toml (optionally paired with a
+        /// uv.lock). Returns the manifest path, or null when the directory
+        /// carries neither. A pyproject.toml wins over a requirements.txt when
+        /// both exist, because the synthesised requirements.txt that
+        /// PrepareForUpdate writes into the package directory must never
+        /// shadow the release's real manifest on a repeated update.
+        /// </summary>
+        internal static string FindDependencyManifest(string package)
+        {
+            if (string.IsNullOrWhiteSpace(package)) return null;
+            try
+            {
+                string pyproject = Path.Combine(package, "pyproject.toml");
+                if (File.Exists(pyproject)) return pyproject;
+                string requirements = Path.Combine(package, "requirements.txt");
+                if (File.Exists(requirements)) return requirements;
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// True when the directory carries any dependency manifest.
+        /// </summary>
+        internal static bool HasDependencyManifest(string package)
+        {
+            return FindDependencyManifest(package) != null;
+        }
+
+        /// <summary>
+        /// Returns the requirements lines that describe the package's Python
+        /// dependencies. A requirements.txt yields its own lines; a
+        /// pyproject.toml + uv.lock pair is synthesised into the classic
+        /// "name==version" form from the lock's pinned entries, because that
+        /// is the exact format the installer and the import probe consume.
+        /// Returns null when no manifest exists.
+        /// </summary>
+        internal static List<string> DependencyLines(string package)
+        {
+            if (string.IsNullOrWhiteSpace(package)) return null;
+            try
+            {
+                string requirements = Path.Combine(package, "requirements.txt");
+                if (File.Exists(requirements))
+                {
+                    return ReadLines(requirements);
+                }
+                string pyproject = Path.Combine(package, "pyproject.toml");
+                if (!File.Exists(pyproject)) return null;
+                // The pyproject [project] dependencies array is the service's
+                // own dependency set — the exact equivalent of the v0.7.x
+                // requirements.txt. The uv.lock also pins test-group and
+                // transitive packages, which the server does not need, so it
+                // is only a fallback for a pyproject without a dependencies
+                // array.
+                var lines = PyprojectDependencies(pyproject);
+                if (lines.Count == 0)
+                {
+                    string lockPath = Path.Combine(package, "uv.lock");
+                    if (File.Exists(lockPath)) lines.AddRange(LockFilePins(lockPath));
+                }
+                return lines;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static List<string> ReadLines(string path)
+        {
+            var lines = new List<string>();
+            foreach (string raw in File.ReadAllLines(path))
+            {
+                string line = (raw ?? "").Trim();
+                if (line.Length == 0 || line[0] == '#') continue;
+                lines.Add(line);
+            }
+            return lines;
+        }
+
+        // Parses the uv.lock "name = ..." / "version = ..." pairs into the
+        // "name==version" form. The lock is TOML, but the two fields we need
+        // are plain key/value lines inside [[package]] blocks, so a small
+        // line parser is exact enough and avoids a TOML dependency.
+        private static List<string> LockFilePins(string lockPath)
+        {
+            var result = new List<string>();
+            string name = null;
+            try
+            {
+                foreach (string raw in File.ReadAllLines(lockPath))
+                {
+                    string line = (raw ?? "").Trim();
+                    if (line.StartsWith("[[package]]", StringComparison.Ordinal))
+                    {
+                        name = null;
+                        continue;
+                    }
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string key = line.Substring(0, eq).Trim();
+                    string value = line.Substring(eq + 1).Trim().Trim('"');
+                    if (string.Equals(key, "name", StringComparison.Ordinal))
+                    {
+                        name = value;
+                    }
+                    else if (string.Equals(key, "version", StringComparison.Ordinal) &&
+                        !string.IsNullOrWhiteSpace(name))
+                    {
+                        result.Add(name + "==" + value);
+                        name = null;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return result;
+        }
+
+        // Fallback for a pyproject.toml without a lock: the [project]
+        // dependencies array. Entries are quoted strings like "numpy==2.5.3".
+        private static List<string> PyprojectDependencies(string pyproject)
+        {
+            var result = new List<string>();
+            try
+            {
+                string[] lines = File.ReadAllLines(pyproject);
+                bool inDependencies = false;
+                foreach (string raw in lines)
+                {
+                    string line = (raw ?? "").Trim();
+                    if (line.StartsWith("dependencies", StringComparison.Ordinal) &&
+                        line.IndexOf('[') >= 0)
+                    {
+                        inDependencies = true;
+                        continue;
+                    }
+                    if (!inDependencies) continue;
+                    if (line.Length == 0) continue;
+                    if (line[0] == ']' || line.StartsWith("[", StringComparison.Ordinal))
+                    {
+                        inDependencies = false;
+                        continue;
+                    }
+                    int open = line.IndexOf('"');
+                    int close = open >= 0 ? line.IndexOf('"', open + 1) : -1;
+                    if (open >= 0 && close > open)
+                    {
+                        string dep = line.Substring(open + 1, close - open - 1).Trim();
+                        if (dep.Length > 0) result.Add(dep);
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return result;
+        }
+
+        private const string SyntheticManifestHeader =
+            "# Synthesised from the release dependency manifest";
+
+        /// <summary>
+        /// Writes the package's dependency lines to a requirements.txt-style
+        /// file inside <paramref name="directory"/> and returns its path. The
+        /// update pipeline calls this on the staging extract directory so the
+        /// existing installer (uv pip install -r) and the import probe both
+        /// find a requirements.txt, regardless of which manifest the release
+        /// shipped. Returns null when the package has no manifest at all.
+        /// </summary>
+        internal static string WriteDependencyManifest(string package, string directory)
+        {
+            List<string> lines = DependencyLines(package);
+            if (lines == null) return null;
+            try
+            {
+                Directory.CreateDirectory(directory);
+                string path = Path.Combine(directory, "requirements.txt");
+                var output = new StringBuilder();
+                output.AppendLine(SyntheticManifestHeader +
+                    " (pyproject.toml / uv.lock or requirements.txt).");
+                foreach (string line in lines) output.AppendLine(line);
+                File.WriteAllText(path, output.ToString(), new UTF8Encoding(false));
+                return path;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// A stable identity for a package's dependency manifest. Two
+        /// packages with the same manifest share the same runtime directory;
+        /// a different manifest gets a new one. The value is hashed so the
+        /// directory name stays short.
+        ///
+        /// Backward compatibility: a v0.7.x environment was keyed on the raw
+        /// content hash of requirements.txt (the old ManagedDirectory did
+        /// Hash(requirements)). To keep pointing at that existing directory,
+        /// a native requirements.txt layout reproduces exactly that hash. A
+        /// pyproject.toml layout (v0.10.0) and any requirements.txt
+        /// synthesised from it are keyed on the normalised dependency lines.
+        /// </summary>
+        internal static string ManifestKey(string package)
+        {
+            if (string.IsNullOrWhiteSpace(package)) return "";
+            try
+            {
+                string requirements = Path.Combine(package, "requirements.txt");
+                if (File.Exists(requirements) && !IsSyntheticManifest(requirements))
+                {
+                    return Hash(requirements);
+                }
+            }
+            catch
+            {
+            }
+            List<string> lines = DependencyLines(package);
+            if (lines == null) return "";
+            var joined = new StringBuilder();
+            foreach (string line in lines) joined.Append(line).Append('\n');
+            return HashText(joined.ToString());
+        }
+
+        private static bool IsSyntheticManifest(string path)
+        {
+            using (var reader = new StreamReader(path, Encoding.UTF8))
+            {
+                string first = reader.ReadLine();
+                return first != null && first.StartsWith(SyntheticManifestHeader, StringComparison.Ordinal);
+            }
+        }
+
         private static string ManagedPython(string env)
         {
             return Path.Combine(env, "Scripts", "python.exe");
@@ -232,11 +487,11 @@ namespace BasaltLauncher
         {
             try
             {
-                string requirements = RequirementsPath(root);
-                if (File.Exists(requirements) && (!File.Exists(Path.Combine(root, Selector)) ||
+                string manifest = FindDependencyManifest(root);
+                if (manifest != null && (!File.Exists(Path.Combine(root, Selector)) ||
                     File.ReadAllText(Path.Combine(root, Selector)).Trim() != ".venv"))
                 {
-                    string managed = ManagedDirectory(root, requirements);
+                    string managed = ManagedDirectory(root, manifest);
                     string managedPython = ManagedPython(managed);
                     if (File.Exists(Path.Combine(managed, "ready")) &&
                         File.Exists(managedPython) &&
@@ -246,7 +501,7 @@ namespace BasaltLauncher
             }
             catch
             {
-                // An unreadable requirements file or a locked runtime folder
+                // An unreadable manifest or a locked runtime folder
                 // must not crash the UI; fall through to the visible .venv.
             }
             string venv = Path.Combine(root, ".venv", "Scripts", "python.exe");
@@ -324,8 +579,8 @@ namespace BasaltLauncher
                 status.RootExists = Directory.Exists(root);
                 status.HasEngine = File.Exists(Path.Combine(root, "bin", "basalt.exe"));
                 status.HasServe = Directory.Exists(Path.Combine(root, "serve"));
-                status.HasRequirements = File.Exists(RequirementsPath(
-                    string.IsNullOrWhiteSpace(package) ? root : package));
+                status.HasRequirements = HasDependencyManifest(
+                    string.IsNullOrWhiteSpace(package) ? root : package);
                 string python = Python(root);
                 status.HasPython = !string.IsNullOrWhiteSpace(python) && File.Exists(python);
                 if (!status.HasPython) return status;
@@ -346,7 +601,7 @@ namespace BasaltLauncher
                         return status;
                     }
                     string probe;
-                    bool modules = ProbeModules(python, root, out probe);
+                    bool modules = ProbeModules(python, root, root, out probe);
                     CudaLoadResult cuda = modules ? CheckCuda(python, root) : null;
                     status.CudaReady = cuda != null && cuda.Ready;
                     if (!modules)
@@ -405,12 +660,29 @@ namespace BasaltLauncher
                 throw new SetupException(InstallFailureKind.MissingFiles, SetupStage.Check,
                     "没有选择安装目录。", null);
             }
-            string requirements = RequirementsPath(string.IsNullOrWhiteSpace(package) ? root : package);
-            if (!File.Exists(requirements))
+            string packageRoot = string.IsNullOrWhiteSpace(package) ? root : package;
+            // v0.7.x ships requirements.txt; v0.10.0 ships pyproject.toml +
+            // uv.lock. FindDependencyManifest prefers pyproject.toml, so a
+            // requirements.txt synthesised by an earlier update never shadows
+            // the release's real manifest. When the new layout is detected,
+            // materialise the classic requirements.txt the installer and the
+            // import probe consume; manifestPath keeps the package directory
+            // so the environment key is derived from the real manifest and
+            // stays stable across repeated updates of the same release.
+            string manifestPath = FindDependencyManifest(packageRoot);
+            string requirements = manifestPath;
+            if (requirements == null)
             {
                 throw new SetupException(InstallFailureKind.MissingFiles, SetupStage.Check,
-                    "运行目录缺少 requirements.txt，无法创建 Python 环境。请重新解压官方 ZIP。", null,
-                    requirements, null, 0, 0);
+                    "更新包目录缺少依赖清单（requirements.txt 或 pyproject.toml），" +
+                    "无法创建 Python 环境：" + packageRoot, null, packageRoot, null, 0, 0);
+            }
+            if (!string.Equals(Path.GetFileName(requirements), "requirements.txt",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                string synthesised = WriteDependencyManifest(packageRoot, packageRoot);
+                if (synthesised != null) requirements = synthesised;
+                manifestPath = packageRoot;
             }
 
             EnsureWritable(root);
@@ -429,7 +701,7 @@ namespace BasaltLauncher
             }
             try
             {
-                return PrepareLocked(root, requirements, home, progress, cancel, update);
+                return PrepareLocked(root, requirements, manifestPath, home, progress, cancel, update);
             }
             finally
             {
@@ -437,11 +709,20 @@ namespace BasaltLauncher
             }
         }
 
-        private static string PrepareLocked(string root, string requirements, string home,
-            Action<SetupProgressUpdate> progress, CancellationToken cancel, BasaltPreparedUpdate update, bool forceManaged = false)
+        private static string PrepareLocked(string root, string requirements, string manifestPath,
+            string home, Action<SetupProgressUpdate> progress, CancellationToken cancel,
+            BasaltPreparedUpdate update, bool forceManaged = false)
         {
             cancel.ThrowIfCancellationRequested();
-            string env = ManagedDirectory(root, requirements);
+            // The environment key must be derived from the real manifest
+            // (pyproject.toml for v0.10.0), never from a synthesised
+            // requirements.txt: the latter only exists while this update runs,
+            // so keying on it would mint a fresh environment on every retry.
+            string keyDirectory = string.IsNullOrWhiteSpace(manifestPath)
+                ? Path.GetDirectoryName(requirements) : manifestPath;
+            string env = ManagedDirectory(root, keyDirectory);
+            string key = ManifestKey(keyDirectory);
+            if (string.IsNullOrEmpty(key)) key = HashText("");
             string probeRoot = Path.GetDirectoryName(requirements);
             if (string.IsNullOrWhiteSpace(probeRoot)) probeRoot = root;
             string operation = "安装 Basalt 环境";
@@ -464,7 +745,7 @@ namespace BasaltLauncher
                 string python = managedReusable ? managedPython : (venvReusable ? userVenv : null);
                 // Rebuild side by side. Moving a populated venv can invalidate absolute paths.
                 if (!pythonReused && (staged || forceManaged || Directory.Exists(env)))
-                    env = Path.Combine(home, "v1-" + Hash(requirements).Substring(0, 16) +
+                    env = Path.Combine(home, "v1-" + key.Substring(0, 16) +
                         "-" + Guid.NewGuid().ToString("N"));
                 if (staged && !pythonReused && update != null)
                 {
@@ -542,7 +823,8 @@ namespace BasaltLauncher
                             "系统 Python " + installedVersion + " 安装依赖失败，改用托管 Python 3.13", failure.Message);
                         DiagnosticsLog.EndOperation(operationId, false, operation);
                         DeleteDirectoryQuiet(env);
-                        return PrepareLocked(root, requirements, home, progress, cancel, update, true);
+                        return PrepareLocked(root, requirements, manifestPath, home,
+                            progress, cancel, update, true);
                     }
                 }
 
@@ -575,7 +857,7 @@ namespace BasaltLauncher
                 cancel.ThrowIfCancellationRequested();
                 Step(progress, 7, "正在验证 Python 解释器", 0.4, null, "Python " + installedVersion);
                 string probeText;
-                if (!ProbeModules(python, probeRoot, out probeText))
+                if (!ProbeModules(python, probeRoot, probeRoot, out probeText))
                 {
                     throw new SetupException(InstallFailureKind.ImportValidation,
                         SetupStage.Verify,
@@ -1407,10 +1689,11 @@ namespace BasaltLauncher
         private static void InstallRequirements(string uvExe, string python, string root,
             string requirements, Action<SetupProgressUpdate> progress, string operationId, CancellationToken cancel)
         {
-            Step(progress, 5, "正在读取 Python 依赖列表", 0.1, null, "requirements.txt");
+            Step(progress, 5, "正在读取 Python 依赖列表", 0.1, null,
+                Path.GetFileName(requirements));
             int count = CountRequirements(requirements);
             Step(progress, 5, "正在准备 Python 依赖", 0.25, null,
-                count > 0 ? count + " 个依赖" : "requirements.txt");
+                count > 0 ? count + " 个依赖" : Path.GetFileName(requirements));
             InstallPackages(uvExe, python, root, "-r " + Quote(requirements), progress, 5,
                 "Python 依赖", operationId, 0.35, 0.95, cancel);
             Step(progress, 5, "Python 依赖已安装", 1, "Python 依赖已安装",
@@ -1695,23 +1978,47 @@ namespace BasaltLauncher
                 string version, detail;
                 bool compatible;
                 return ProbeInterpreter(python, root, out version, out compatible, out detail) &&
-                    compatible && ProbeModules(python, package, out detail) && CheckCuda(python, root).Ready;
+                    compatible && ProbeModules(python, package, root, out detail) && CheckCuda(python, root).Ready;
             }
             catch (System.ComponentModel.Win32Exception) { return false; }
             catch (IOException) { return false; }
         }
 
-        private static bool ProbeModules(string python, string workingDirectory, out string detail)
+        private static bool ProbeModules(string python, string workingDirectory,
+            string manifestDirectory, out string detail)
         {
             detail = "";
+            // The pin list lives in the working directory as a requirements.txt
+            // only for v0.7.x packages. v0.10.0 ships pyproject.toml + uv.lock,
+            // so the pins are passed in-memory when no requirements.txt is
+            // present; the import check itself is identical either way.
+            string pinFile = Path.Combine(workingDirectory ?? "", "requirements.txt");
+            bool hasPinFile = File.Exists(pinFile);
+            string pinsInline = "";
+            if (!hasPinFile)
+            {
+                List<string> lines = DependencyLines(
+                    string.IsNullOrWhiteSpace(manifestDirectory) ? workingDirectory : manifestDirectory);
+                if (lines == null) lines = new List<string>();
+                var builder = new StringBuilder();
+                foreach (string line in lines)
+                {
+                    if (builder.Length > 0) builder.Append(";");
+                    builder.Append(line);
+                }
+                pinsInline = builder.ToString();
+            }
             var variables = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 { "PYTHONNOUSERSITE", "1" },
                 { "PYTHONIOENCODING", "utf-8" }
             };
+            string pinSource = hasPinFile
+                ? "lines=pathlib.Path('requirements.txt').read_text(encoding='utf-8-sig').splitlines();"
+                : "lines=(" + PythonQuote(pinsInline) + ").split(';');";
             CommandResult result = RunCommand(python,
                 "-B -c \"import importlib.metadata as md, pathlib, sys; " +
-                "lines=pathlib.Path('requirements.txt').read_text(encoding='utf-8-sig').splitlines(); " +
+                pinSource +
                 "pins=[s.split('#')[0].strip().split('==',1) for s in lines if '==' in s.split('#')[0]]; " +
                 "bad=[n+'=='+v+' (found '+md.version(n.strip())+')' for n,v in pins if md.version(n.strip())!=v.strip()]; " +
                 "bad and sys.exit('Version mismatch: '+', '.join(bad)); " +
@@ -1724,6 +2031,14 @@ namespace BasaltLauncher
             }
             detail = result.AllText;
             return result.ExitCode == 0;
+        }
+
+        // Wraps a value in single quotes for the -c script, escaping the two
+        // characters that would otherwise break the shell-level quoting.
+        private static string PythonQuote(string value)
+        {
+            return "'" + (value ?? "")
+                .Replace("\\", "\\\\").Replace("'", "\\'") + "'";
         }
 
         private static List<string> LibraryDirectories(string python)
@@ -1854,7 +2169,11 @@ namespace BasaltLauncher
                 lines.Add("schema=1");
                 lines.Add("python=" + pythonVersion);
                 lines.Add("uv=" + UvVersion);
-                lines.Add("requirements_sha256=" + Hash(requirements));
+                // Identity of the manifest the environment was built from.
+                // HashText works on content, so a synthesised requirements.txt
+                // and the original pyproject.toml/uv.lock both hash cleanly.
+                lines.Add("requirements_sha256=" + HashText(
+                    File.Exists(requirements) ? File.ReadAllText(requirements) : ""));
                 lines.Add("cuda_runtime=" + CudaRuntimeVersion);
                 lines.Add("cublas=" + CublasVersion);
                 lines.Add("mode=" + mode);

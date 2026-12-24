@@ -711,7 +711,7 @@ namespace BasaltLauncher
                     : Color.FromArgb(224, 132, 132);
             }
 
-            installButton.Text = valid && hasServe && File.Exists(Path.Combine(root, "requirements.txt"))
+            installButton.Text = valid && hasServe && RuntimeEnvironment.HasDependencyManifest(root)
                 ? (hasServe && !hasVenv
                     ? UiLanguage.T("安装 Python 环境", "Install Python runtime")
                     : UiLanguage.T("修复 / 更新环境", "Repair / update runtime"))
@@ -1518,7 +1518,7 @@ namespace BasaltLauncher
 
             bool canUsePython = IsBasaltRoot(target) &&
                 Directory.Exists(Path.Combine(target, "serve")) &&
-                File.Exists(Path.Combine(target, "requirements.txt"));
+                RuntimeEnvironment.HasDependencyManifest(target);
             if (!canUsePython)
             {
                 await InstallOnlineAsync(resume);
@@ -1663,6 +1663,7 @@ namespace BasaltLauncher
             try
             {
                 engineMonitor.Reset(0);
+                engineMonitor.SourceName = "GitHub";
                 progressPanel.ShowContent("正在下载 Basalt 引擎 " + release.Tag + "　约 0%",
                     "准备连接 GitHub", null, null, 0, false, false, false);
                 ShowInlineProgress("正在下载 Basalt 引擎 " + release.Tag + " · 0%",
@@ -1679,6 +1680,11 @@ namespace BasaltLauncher
                             progressPanel.SetPausable(percent >= 0 && percent < 100);
                             engineMonitor.Report(received);
                             DownloadSlowState slow = engineMonitor.Evaluate(percent >= 0, received >= 0);
+                            // Single-connection GitHub download: show the measured
+                            // speed so a slow link is distinguishable from a stall.
+                            string speedText = engineMonitor.BytesPerSecond > 0
+                                ? " · " + SetupFormat.Speed(engineMonitor.BytesPerSecond)
+                                : "";
                             if (percent >= 100)
                             {
                                 currentEnginePercent = 24;
@@ -1694,18 +1700,19 @@ namespace BasaltLauncher
                             int mapped = percent >= 0 ? (int)Math.Round(percent * 0.22) : currentEnginePercent;
                             currentEnginePercent = Math.Max(currentEnginePercent, mapped);
                             string hint = slow == DownloadSlowState.Slow
-                                ? "当前下载速度较慢。可换个网络，或开启网络加速工具后重试。"
+                                ? "当前下载速度较慢（单线程直连 GitHub）。可换个网络，或开启网络加速工具后重试。"
                                 : "";
+                            string sourceLine = " · 来源 GitHub" + speedText;
                             progressPanel.ShowContent(
                                 "正在下载 Basalt 引擎 " + release.Tag + "　约 " + mapped + "%",
                                 "更新包 " + SetupFormat.Bytes(received) +
                                 (total > 0 ? " / " + SetupFormat.Bytes(total) : "") +
-                                " · 来源 GitHub",
+                                sourceLine,
                                 hint, null, mapped, false, false, false);
                             ShowInlineProgress("正在下载 Basalt 引擎 " + release.Tag + " · " + mapped + "%",
                                 "更新包 " + SetupFormat.Bytes(received) +
                                 (total > 0 ? " / " + SetupFormat.Bytes(total) : "") +
-                                " · 来源 GitHub",
+                                sourceLine,
                                 hint, mapped, false, true);
                         }));
                     }

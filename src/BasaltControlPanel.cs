@@ -7,6 +7,7 @@ using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -209,6 +210,8 @@ namespace BasaltLauncher
         private readonly FlatButton launcherUpdateButton;
         private readonly FlatButton updateButton;
         private readonly LinkLabel launcherUpdateNotice;
+        private readonly FlatButton autoUpdateButton;
+        private readonly FlatButton restoreEngineButton;
         private readonly FlatButton autoStopButton;
         private readonly FlatButton memoryCleanButton;
         private readonly FlatButton setupButton;
@@ -226,6 +229,7 @@ namespace BasaltLauncher
         private const int LauncherUpdateCheckTimeoutMs = 12000;
         private LauncherReleaseInfo pendingLauncherUpdate;
         private bool updateCheckRunning;
+        private bool updateCheckFailed;
         private bool updateInProgress;
         private bool launcherUpdateCheckRunning;
         private bool launcherUpdateInProgress;
@@ -262,6 +266,16 @@ namespace BasaltLauncher
         private DateTime nextModelCheckUtc;
         private bool checkingModels;
         private string modelNoticeFolder;
+
+        // Unattended update state. The policy is loaded once; the runner flags
+        // keep a background pass from colliding with a manual update, the
+        // setup wizard, or another background pass.
+        private AutoUpdatePolicy autoUpdatePolicy;
+        private bool autoUpdateEngineRunning;
+        private bool autoUpdateModelRunning;
+        private DateTime nextEngineUpdateCheckUtc = DateTime.MinValue;
+        private bool restoreEngineRunning;
+        private bool restoreBackupAvailable;
         private Process serverProcess;
         private ServerState lastState;
         private AgentConfigForm agentDialog;
@@ -292,6 +306,7 @@ namespace BasaltLauncher
                 : Path.GetFullPath(rootOverride);
             LoadPreferences();
             LoadAutoStopPreference();
+            LoadAutoUpdatePolicy();
             // One-shot migration for builds without the button keeper: seed
             // the stored power-button preference from the current plan so the
             // user's configured actions survive the first plan switch.
@@ -619,13 +634,37 @@ namespace BasaltLauncher
             Controls.Add(autoStopButton);
             UpdateAutoStopButton();
 
+            // Unattended update entry. The label carries the live policy scope
+            // (AutoUpdatePolicy.Describe) so the button doubles as a status
+            // readout; clicking it opens the policy dialog.
+            autoUpdateButton = MakeButton("无人值守 关", 484, 444, 112, Color.FromArgb(15, 21, 29), Color.FromArgb(146, 158, 172));
+            autoUpdateButton.BorderColor = Color.Transparent;
+            autoUpdateButton.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
+            autoUpdateButton.Height = 26;
+            autoUpdateButton.Click += delegate { ShowAutoUpdateDialog(); };
+            Controls.Add(autoUpdateButton);
+
+            // One-click engine rollback. The button is only enabled while a
+            // complete pre-update backup exists under updates\backup-*; the
+            // availability is refreshed by RefreshRestoreEngineButton after
+            // every install, restore and startup, so the button never offers
+            // a restore that would fail.
+            restoreEngineButton = MakeButton(UiLanguage.T("恢复更新前引擎", "Restore previous engine"),
+                28, 416, 130, Color.FromArgb(15, 21, 29), Color.FromArgb(146, 158, 172));
+            restoreEngineButton.BorderColor = Color.Transparent;
+            restoreEngineButton.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
+            restoreEngineButton.Height = 24;
+            restoreEngineButton.Enabled = false;
+            restoreEngineButton.Click += async delegate { await RestoreEngineAsync(); };
+            Controls.Add(restoreEngineButton);
+
             // The reserve is a soft floor, not an exit: this button is the
             // first lever when free RAM dips under it. POST /v1/trim moves
             // parked conversations to disk and gives the working set back
             // without reloading the model. ApplyResponsiveLayout repositions
             // it with the rest of the footer row.
             memoryCleanButton = MakeButton(UiLanguage.T("清理内存", "Clean memory"),
-                484, 444, 84, Color.FromArgb(15, 21, 29), Color.FromArgb(146, 158, 172));
+                604, 444, 84, Color.FromArgb(15, 21, 29), Color.FromArgb(146, 158, 172));
             memoryCleanButton.BorderColor = Color.Transparent;
             memoryCleanButton.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
             memoryCleanButton.Height = 26;
@@ -637,8 +676,8 @@ namespace BasaltLauncher
             // Long status lines wrap to a second line instead of being clipped
             // with an ellipsis; the footer row is tall enough for two lines.
             footerLabel.AutoEllipsis = false;
-            footerLabel.Location = new Point(484, 436);
-            footerLabel.Size = new Size(130, 34);
+            footerLabel.Location = new Point(604, 436);
+            footerLabel.Size = new Size(90, 34);
             footerLabel.Font = new Font("Microsoft YaHei UI", 7.0F, FontStyle.Regular, GraphicsUnit.Point);
             footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
             footerLabel.BackColor = Color.FromArgb(15, 21, 29);
@@ -668,6 +707,13 @@ namespace BasaltLauncher
                 if (initialRefreshComplete && !checkingModels && !setupOpen && !busy &&
                     DateTime.UtcNow >= nextModelCheckUtc)
                     CheckCatalogOnTimer();
+                // Unattended engine check runs on its own cadence (every 6h)
+                // and never while a manual update, the wizard or another
+                // background pass is already running.
+                if (initialRefreshComplete && !updateInProgress && !updateCheckRunning &&
+                    !autoUpdateEngineRunning && !setupOpen && !busy &&
+                    DateTime.UtcNow >= nextEngineUpdateCheckUtc)
+                    CheckEngineUpdateOnTimer();
                 if (!busy && !refreshing)
                 {
                     await RefreshAsync(false);
@@ -704,6 +750,7 @@ namespace BasaltLauncher
                 finally
                 {
                     initialRefreshComplete = true;
+                    RefreshRestoreEngineButton();
                 }
                 await RefreshLocalBasaltVersionAsync();
                 await CheckForUpdatesAsync(false);
@@ -824,14 +871,24 @@ namespace BasaltLauncher
             openButton.SetBounds(left + (actionWidth + actionGap) * 3, actionY, actionWidth, Px(38));
 
             int footerY = Px(444) + extraHeight;
+            int gap = Px(8);
             launcherUpdateButton.SetBounds(left, footerY, Px(160), Px(26));
-            updateButton.SetBounds(Px(196), footerY, Px(160), Px(26));
-            autoStopButton.SetBounds(Px(364), footerY, Px(112), Px(26));
+            updateButton.SetBounds(left + Px(160) + gap, footerY, Px(160), Px(26));
+            int autoStopX = left + Px(160) + gap + Px(160) + gap;
+            autoStopButton.SetBounds(autoStopX, footerY, Px(112), Px(26));
+            int autoUpdateX = autoStopX + Px(112) + gap;
+            autoUpdateButton.SetBounds(autoUpdateX, footerY, Px(112), Px(26));
             int setupX = clientWidth - Px(28) - Px(110);
             setupButton.SetBounds(setupX, footerY, Px(110), Px(26));
-            memoryCleanButton.SetBounds(Px(484), footerY, Px(84), Px(26));
-            footerLabel.SetBounds(Px(484) + Px(84) + Px(8), footerY - Px(8),
-                Math.Max(Px(20), setupX - Px(8) - Px(484) - Px(84) - Px(8)), Px(34));
+            int cleanX = autoUpdateX + Px(112) + gap;
+            memoryCleanButton.SetBounds(cleanX, footerY, Px(84), Px(26));
+            footerLabel.SetBounds(cleanX + Px(84) + Px(8), footerY - Px(8),
+                Math.Max(Px(20), setupX - Px(8) - cleanX - Px(84) - Px(8)), Px(34));
+
+            // The rollback button sits above the footer row, left-aligned with
+            // the action column. It moves with the footer so a taller window
+            // never overlaps the metric card.
+            restoreEngineButton.SetBounds(left, Px(416) + extraHeight, Px(130), Px(24));
         }
 
         private static void SetMetricBounds(Control control, int x, int y, int width, int height)
@@ -1833,6 +1890,7 @@ namespace BasaltLauncher
             SetContextButtonsEnabled(true);
             UpdateContextSelection();
             UpdateLanShareButton();
+            RefreshRestoreEngineButton();
         }
 
         private void SetError(string message)
@@ -1853,6 +1911,7 @@ namespace BasaltLauncher
             openButton.Enabled = false;
             SetContextButtonsEnabled(true);
             UpdateLanShareButton();
+            RefreshRestoreEngineButton();
             DiagnosticsLog.Warn(DiagnosticsArea.Ui, "主界面", "状态错误", message, "");
         }
 
@@ -4216,9 +4275,153 @@ namespace BasaltLauncher
                     retry |= entry.CheckFailed;
                 nextModelCheckUtc = DateTime.UtcNow.AddMinutes(retry ? 15 : 60);
                 RefreshUpdateNotice();
+                await EvaluateAutoUpdateModelAsync(folder);
             }
             catch (Exception ex) { Debug.WriteLine(ex); }
             finally { checkingModels = false; }
+        }
+
+        /// <summary>
+        /// Decides whether an installed model should be refreshed without any
+        /// click, then downloads it. The decision is the pure
+        /// AutoUpdateDecision.ForModel; this method turns "yes" into a
+        /// ModelDownload.Fetch on a worker thread and logs the outcome. The
+        /// download itself runs off the UI thread (a GB-sized weight file must
+        /// not freeze the console), while the decision and the post-download
+        /// UI updates stay on the UI thread. A model swap never runs while the
+        /// service has a request in flight, and only inside the quiet window.
+        /// </summary>
+        private async Task EvaluateAutoUpdateModelAsync(string folder)
+        {
+            if (autoUpdatePolicy == null || !autoUpdatePolicy.Enabled ||
+                autoUpdateModelRunning || autoUpdateEngineRunning ||
+                updateInProgress || busy || setupOpen)
+            {
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(folder))
+            {
+                return;
+            }
+            if (autoUpdatePolicy.ModelScope == AutoUpdateModelScope.Off)
+            {
+                return;
+            }
+
+            string selectedPath = GetModelPreferenceValue();
+            string selectedFile = string.IsNullOrWhiteSpace(selectedPath)
+                ? null : Path.GetFileName(selectedPath);
+            bool selectedHasUpdate = false;
+            int updateCount = 0;
+            ModelCatalogEntry candidate = null;
+            foreach (var entry in ModelCatalog.Entries)
+            {
+                if (!entry.HasUpdate(folder))
+                {
+                    continue;
+                }
+                updateCount++;
+                if (!string.IsNullOrWhiteSpace(selectedFile) &&
+                    string.Equals(entry.FileName, selectedFile,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    selectedHasUpdate = true;
+                }
+                // Prefer the model the service actually serves; otherwise take
+                // the first installed one that has a newer file.
+                if (candidate == null ||
+                    (!string.IsNullOrWhiteSpace(selectedFile) &&
+                     string.Equals(entry.FileName, selectedFile,
+                         StringComparison.OrdinalIgnoreCase)))
+                {
+                    candidate = entry;
+                }
+            }
+            if (candidate == null || updateCount == 0)
+            {
+                return;
+            }
+
+            bool serviceIdle = !running || (!requestBusy && !busy);
+            bool inWindow = autoUpdatePolicy.InDownloadWindow(DateTime.Now);
+            if (AutoUpdateDecision.ForModel(autoUpdatePolicy, true,
+                    selectedHasUpdate, updateCount, inWindow, serviceIdle) !=
+                AutoUpdateAction.DownloadModel)
+            {
+                DiagnosticsLog.Info(DiagnosticsArea.Model, "无人值守模型检查",
+                    "跳过",
+                    string.Format("发现 {0} 个可更新模型；范围={1}，空闲={2}，窗口={3}，当前模型有更新={4}",
+                        updateCount, autoUpdatePolicy.ModelScope, serviceIdle,
+                        inWindow, selectedHasUpdate));
+                return;
+            }
+
+            string already = LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath,
+                AutoUpdatePolicy.LastModelFileKey);
+            if (!string.IsNullOrWhiteSpace(already) &&
+                string.Equals(already, candidate.FileName,
+                    StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(LauncherStorage.ReadValue(LauncherStorage.PrefsReadPath,
+                    AutoUpdatePolicy.LastModelCheckKey),
+                    candidate.UpdatedAt, StringComparison.OrdinalIgnoreCase))
+            {
+                // Already offered this exact file; wait for the next check so
+                // a failed download does not spin in a tight loop.
+                return;
+            }
+
+            autoUpdateModelRunning = true;
+            DiagnosticsLog.Info(DiagnosticsArea.Model, "无人值守模型更新",
+                "开始", "准备下载 " + candidate.FileName +
+                "（" + candidate.SizeText + "）");
+            try
+            {
+                var progress = new Progress<ModelDownloadProgress>(delegate(ModelDownloadProgress info)
+                {
+                    if (IsDisposed || info == null)
+                    {
+                        return;
+                    }
+                    detailLabel.Text = string.Format("无人值守下载模型 {0}% · {1} / {2}",
+                        info.Percent,
+                        ModelCatalog.FormatSize(info.Received),
+                        ModelCatalog.FormatSize(info.Total));
+                });
+                // The download runs on a worker thread: a GB-sized weight file
+                // must not freeze the console. Progress<T> posts back to the
+                // UI thread automatically, so the readout stays live.
+                string saved = await Task.Run(delegate
+                {
+                    return ModelDownload.Fetch(candidate, folder,
+                        CancellationToken.None, progress, true);
+                });
+                candidate.UpdateAvailable = false;
+                candidate.CheckedFolder = folder;
+                LauncherStorage.UpdateValues(LauncherStorage.PrefsWritePath, new[]
+                {
+                    new KeyValuePair<string, string>(AutoUpdatePolicy.LastModelFileKey,
+                        candidate.FileName),
+                    new KeyValuePair<string, string>(AutoUpdatePolicy.LastModelCheckKey,
+                        candidate.UpdatedAt ?? "")
+                });
+                footerLabel.ForeColor = Color.FromArgb(78, 211, 154);
+                footerLabel.Text = "已无人值守更新模型 " + candidate.FileName;
+                DiagnosticsLog.Info(DiagnosticsArea.Model, "无人值守模型更新",
+                    "完成", "已保存到 " + saved);
+                RefreshUpdateNotice();
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("unattended model update failed: " + ex.Message);
+                DiagnosticsLog.Error(DiagnosticsArea.Model, "无人值守模型更新",
+                    "失败", "下载 " + candidate.FileName + " 失败", ex);
+                footerLabel.ForeColor = Color.FromArgb(214, 150, 120);
+                footerLabel.Text = "无人值守模型更新失败：" + candidate.FileName;
+            }
+            finally
+            {
+                autoUpdateModelRunning = false;
+            }
         }
 
         private void OnUpdateNoticeLinkClicked(object sender, LinkLabelLinkClickedEventArgs e)
@@ -4542,7 +4745,7 @@ namespace BasaltLauncher
                 {
                     prepared.Cleanup();
                 }
-                string reason = DescribeUpdateError(ex);
+                string reason = BasaltUpdateChecker.DescribeUpdateError(ex);
                 if (string.IsNullOrWhiteSpace(reason) || reason == "无法读取 GitHub 更新信息")
                 {
                     reason = ex.Message;
@@ -4697,7 +4900,80 @@ namespace BasaltLauncher
             }
         }
 
-        private async Task CheckForUpdatesAsync(bool manual = false)
+        /// <summary>
+        /// The unattended engine pass. Runs at most once every 6 hours, never
+        /// while the console is busy, and only when the policy is enabled. It
+        /// reuses the same CheckForUpdatesAsync check (which also refreshes the
+        /// visible button) and then hands the decision to the pure
+        /// AutoUpdateDecision.ForEngine; a "yes" starts the dialog-free install
+        /// pipeline. The whole pass is logged to DiagnosticsLog so a long
+        /// running machine keeps an audit trail of every check.
+        /// </summary>
+        private async void CheckEngineUpdateOnTimer()
+        {
+            if (autoUpdatePolicy == null || !autoUpdatePolicy.Enabled ||
+                autoUpdateEngineRunning)
+            {
+                nextEngineUpdateCheckUtc = DateTime.UtcNow.AddMinutes(15);
+                return;
+            }
+            autoUpdateEngineRunning = true;
+            string operationId = DiagnosticsLog.BeginOperation(DiagnosticsArea.Update,
+                "无人值守引擎检查", "策略：" + AutoUpdatePolicy.Describe(autoUpdatePolicy));
+            try
+            {
+                // unattended=true bypasses the 24-hour background-check gate:
+                // this pass is the gate owner, so the decision below always
+                // sees a fresh check result instead of a stale one.
+                await CheckForUpdatesAsync(false, true);
+                bool checkSucceeded = !updateCheckFailed;
+                AutoUpdateAction action = checkSucceeded
+                    ? AutoUpdateDecision.ForEngine(autoUpdatePolicy, true,
+                        basaltUpdateAvailable, latestReleaseTag, localBasaltVersion)
+                    : AutoUpdateAction.None;
+                if (action == AutoUpdateAction.InstallEngine &&
+                    !string.IsNullOrWhiteSpace(latestReleaseTag))
+                {
+                    DiagnosticsLog.Info(DiagnosticsArea.Update, "无人值守引擎检查",
+                        "发现更新", "准备安装 " + latestReleaseTag);
+                    await RunOnlineUpdateAsync(latestReleaseTag, true,
+                        delegate(bool ok, string summary)
+                        {
+                            DiagnosticsLog.EndOperation(operationId, ok, summary);
+                            // Leave a gap so a failed install does not retry
+                            // on the very next timer tick.
+                            nextEngineUpdateCheckUtc = DateTime.UtcNow.AddHours(6);
+                        });
+                    return;
+                }
+                DiagnosticsLog.Info(DiagnosticsArea.Update, "无人值守引擎检查",
+                    checkSucceeded ? "无需更新" : "检查失败",
+                    checkSucceeded
+                        ? "本地 " + (string.IsNullOrWhiteSpace(localBasaltVersion)
+                            ? "未知" : localBasaltVersion) + "，最新 " +
+                          (string.IsNullOrWhiteSpace(latestReleaseTag)
+                              ? "未知" : latestReleaseTag)
+                        : "网络或 GitHub 不可达，稍后重试");
+                nextEngineUpdateCheckUtc = DateTime.UtcNow.AddHours(6);
+                DiagnosticsLog.EndOperation(operationId, checkSucceeded,
+                    checkSucceeded ? "无可用更新" : "检查失败");
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("unattended engine check failed: " + ex.Message);
+                DiagnosticsLog.Error(DiagnosticsArea.Update, "无人值守引擎检查",
+                    "异常", "无人值守引擎检查异常", ex);
+                nextEngineUpdateCheckUtc = DateTime.UtcNow.AddMinutes(30);
+                DiagnosticsLog.EndOperation(operationId, false, "检查异常");
+            }
+            finally
+            {
+                autoUpdateEngineRunning = false;
+            }
+        }
+
+        private async Task CheckForUpdatesAsync(bool manual = false,
+            bool unattended = false)
         {
             if (updateCheckRunning || updateInProgress || busy || setupOpen)
             {
@@ -4706,14 +4982,18 @@ namespace BasaltLauncher
 
             // Do not hit the Basalt release feed on every launch. The console
             // still checks once a day in the background; the visible update
-            // button remains a manual, always-on-demand entry point.
-            if (!manual &&
+            // button remains a manual, always-on-demand entry point. The
+            // unattended pass is exempt: its own 6-hour cadence is the
+            // throttle, and silently returning here would leave the
+            // unattended decision working on a stale check result.
+            if (!manual && !unattended &&
                 DateTime.UtcNow - lastBasaltUpdateCheckUtc < BasaltUpdateCheckInterval)
             {
                 return;
             }
 
             updateCheckRunning = true;
+            updateCheckFailed = false;
             int revision = ++basaltStatusRevision;
             if (manual)
             {
@@ -4801,9 +5081,18 @@ namespace BasaltLauncher
             catch (Exception ex)
             {
                 Debug.WriteLine("update check failed: " + ex.Message);
+                updateCheckFailed = true;
+                string reason = BasaltUpdateChecker.DescribeUpdateError(ex);
+                // The check failure must leave an audit trail, not just a
+                // button label: on a long-running machine the user cannot see
+                // a popup after the fact, and the unattended pass needs the
+                // same record. This is the "检测日志处理" requirement for the
+                // update path.
+                DiagnosticsLog.Error(DiagnosticsArea.Update,
+                    manual ? "Basalt 更新检查" : "后台 Basalt 更新检查",
+                    "失败", reason, ex);
                 if (manual)
                 {
-                    string reason = DescribeUpdateError(ex);
                     updateButton.Text = UiLanguage.T("Basalt 更新失败 · 重试",
                         "Basalt update failed · Retry");
                     updateButton.ForeColor = Color.FromArgb(224, 158, 126);
@@ -4828,22 +5117,44 @@ namespace BasaltLauncher
 
         private async Task RunOnlineUpdateAsync(string tag)
         {
+            await RunOnlineUpdateAsync(tag, false, null);
+        }
+
+        /// <summary>
+        /// The engine update pipeline. unattended=true skips both confirmation
+        /// dialogs and drives the run from the background checker; the optional
+        /// onResult callback reports the outcome so the unattended runner can
+        /// decide whether to retry or give up. Models, control_prefs.ini and
+        /// the Ada config presets are never touched here: BasaltUpdater.Install
+        /// only swaps bin/serve/data/docs/tools.
+        /// </summary>
+        private async Task RunOnlineUpdateAsync(string tag, bool unattended,
+            Action<bool, string> onResult)
+        {
             if (updateInProgress || string.IsNullOrWhiteSpace(tag))
             {
                 return;
             }
 
-            DialogResult confirm = MessageBox.Show(this,
-                "将从 Basalt-Ada Release 下载并安装 " + tag + "。\n" +
-                ReleaseDateLine(latestBasaltPublishedAt) + "\n" +
-                "只替换 bin、serve 等运行时文件，不会改动 models、模型文件或已有配置；" +
-                "更新包会校验 SHA-256。\n" +
-                "该通道只接受 -ada 构建（sm_89），上游 Blackwell 包会被拒绝。\n\n继续吗？",
-                "Basalt 控制台 · 在线更新",
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-            if (confirm != DialogResult.Yes)
+            string operationId = DiagnosticsLog.BeginOperation(DiagnosticsArea.Update,
+                unattended ? "无人值守引擎更新" : "在线更新引擎",
+                "目标 " + tag + " · 当前 " + (string.IsNullOrWhiteSpace(localBasaltVersion)
+                    ? "未知" : localBasaltVersion));
+
+            if (!unattended)
             {
-                return;
+                DialogResult confirm = MessageBox.Show(this,
+                    "将从 Basalt-Ada Release 下载并安装 " + tag + "。\n" +
+                    ReleaseDateLine(latestBasaltPublishedAt) + "\n" +
+                    "只替换 bin、serve 等运行时文件，不会改动 models、模型文件或已有配置；" +
+                    "更新包会校验 SHA-256。\n" +
+                    "该通道只接受 -ada 构建（sm_89），上游 Blackwell 包会被拒绝。\n\n继续吗？",
+                    "Basalt 控制台 · 在线更新",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (confirm != DialogResult.Yes)
+                {
+                    return;
+                }
             }
 
             updateInProgress = true;
@@ -4876,6 +5187,7 @@ namespace BasaltLauncher
 
                 var engineSpeed = new DownloadSpeedMonitor();
                 engineSpeed.Reset(0);
+                engineSpeed.SourceName = "GitHub";
                 Action<int, long, long> progress = delegate(int percent, long received, long total)
                 {
                     if (IsDisposed)
@@ -4889,7 +5201,8 @@ namespace BasaltLauncher
                             engineSpeed.Report(received);
                             DownloadSlowState slow = engineSpeed.Evaluate(percent >= 0, received >= 0);
                             UpdateDownloadProgress(tag, percent, received, total,
-                                slow == DownloadSlowState.Slow);
+                                slow == DownloadSlowState.Slow,
+                                engineSpeed.BytesPerSecond);
                         }));
                     }
                     catch
@@ -4916,7 +5229,7 @@ namespace BasaltLauncher
                             }
                             if (update.Slow)
                             {
-                                footerLabel.Text = "下载较慢。可换网络或开启加速后重试。";
+                                footerLabel.Text = "下载较慢（单线程直连 GitHub）。可开启加速器/代理，或换网络后重试。";
                                 footerLabel.ForeColor = Color.FromArgb(224, 158, 126);
                             }
                             else
@@ -4937,21 +5250,30 @@ namespace BasaltLauncher
 
                 if (wasRunning)
                 {
-                    DialogResult answer = MessageBox.Show(
-                        this,
-                        "在线更新需要停止当前 Basalt 服务，更新完成后会自动重启。继续吗？",
-                        "Basalt 控制台 · 在线更新",
-                        MessageBoxButtons.YesNo,
-                        MessageBoxIcon.Question);
-                    if (answer != DialogResult.Yes)
+                    if (!unattended)
                     {
-                        updateButton.Text = "Basalt " + tag + " 可更新";
-                        updateButton.ForeColor = Color.FromArgb(246, 183, 89);
-                        updateButton.BorderColor = Color.FromArgb(92, 68, 35);
-                        SetUpdateBusy("已取消更新", "更新包已校验通过，服务没有改动。");
-                        return;
+                        DialogResult answer = MessageBox.Show(
+                            this,
+                            "在线更新需要停止当前 Basalt 服务，更新完成后会自动重启。继续吗？",
+                            "Basalt 控制台 · 在线更新",
+                            MessageBoxButtons.YesNo,
+                            MessageBoxIcon.Question);
+                        if (answer != DialogResult.Yes)
+                        {
+                            updateButton.Text = "Basalt " + tag + " 可更新";
+                            updateButton.ForeColor = Color.FromArgb(246, 183, 89);
+                            updateButton.BorderColor = Color.FromArgb(92, 68, 35);
+                            SetUpdateBusy("已取消更新", "更新包已校验通过，服务没有改动。");
+                            DiagnosticsLog.EndOperation(operationId, true,
+                                "用户取消，服务未改动");
+                            if (onResult != null) onResult(false, "cancelled");
+                            return;
+                        }
                     }
 
+                    DiagnosticsLog.Info(DiagnosticsArea.Update,
+                        unattended ? "无人值守引擎更新" : "在线更新引擎",
+                        "停止服务", "正在停止 " + ServerEndpoint.Port + " 上的旧服务");
                     SetUpdateBusy("正在停止旧服务", "更新完成后会自动重启 " +
                         Contexts[selectedContext].Label + "。");
                     bool stopped = await StopServerInternalAsync();
@@ -4998,32 +5320,53 @@ namespace BasaltLauncher
                 updateButton.ForeColor = Color.FromArgb(78, 211, 154);
                 updateButton.BorderColor = Color.FromArgb(42, 92, 74);
 
-                if (wasRunning)
+                bool shouldRestart = wasRunning &&
+                    (!unattended || (autoUpdatePolicy == null ||
+                        autoUpdatePolicy.RestartAfterUpdate));
+                if (shouldRestart)
                 {
+                    DiagnosticsLog.Info(DiagnosticsArea.Update,
+                        unattended ? "无人值守引擎更新" : "在线更新引擎",
+                        "重启服务", "更新完成，正在重新加载 " +
+                        Contexts[selectedContext].Label);
                     SetUpdateBusy("正在重启服务", "更新完成，正在重新加载 " +
                         Contexts[selectedContext].Label + "…");
                     bool restarted = await StartServerInternalAsync();
                     if (restarted)
                     {
-                        finalFooter = "已在线更新到 " + tag + "，服务已自动重启";
+                        finalFooter = unattended
+                            ? "已无人值守更新到 " + tag + "，服务已自动重启"
+                            : "已在线更新到 " + tag + "，服务已自动重启";
                         finalFooterColor = Color.FromArgb(78, 211, 154);
+                        DiagnosticsLog.EndOperation(operationId, true,
+                            "已更新到 " + tag + " 并重启服务");
+                        if (onResult != null) onResult(true, finalFooter);
                     }
                     else
                     {
-                        finalFooter = "已更新到 " + tag + "，但服务启动失败，请点“启动服务”";
+                        finalFooter = unattended
+                            ? "已更新到 " + tag + "，但服务启动失败，请点“启动服务”"
+                            : "已更新到 " + tag + "，但服务启动失败，请点“启动服务”";
                         finalFooterColor = Color.FromArgb(240, 166, 58);
+                        DiagnosticsLog.EndOperation(operationId, false,
+                            "已更新到 " + tag + "，服务启动失败");
+                        if (onResult != null) onResult(false, finalFooter);
                     }
                 }
                 else
                 {
-                    finalFooter = "已在线更新到 " + tag + "；当前服务未启动";
+                    finalFooter = unattended
+                        ? "已无人值守更新到 " + tag + "；按设置未自动重启服务"
+                        : "已在线更新到 " + tag + "；当前服务未启动";
                     finalFooterColor = Color.FromArgb(78, 211, 154);
+                    DiagnosticsLog.EndOperation(operationId, true, finalFooter);
+                    if (onResult != null) onResult(true, finalFooter);
                 }
             }
             catch (Exception ex)
             {
                 Debug.WriteLine("online update failed: " + ex.Message);
-                string reason = DescribeUpdateError(ex);
+                string reason = BasaltUpdateChecker.DescribeUpdateError(ex);
                 if (string.IsNullOrWhiteSpace(reason) ||
                     reason == "无法读取 GitHub 更新信息")
                 {
@@ -5032,8 +5375,13 @@ namespace BasaltLauncher
                 updateButton.Text = "Basalt 更新失败 · 重试";
                 updateButton.ForeColor = Color.FromArgb(224, 158, 126);
                 updateButton.BorderColor = Color.FromArgb(92, 58, 46);
-                finalFooter = "在线更新失败：" + reason + "";
+                finalFooter = (unattended ? "无人值守更新失败：" : "在线更新失败：") + reason;
                 finalFooterColor = Color.FromArgb(214, 150, 120);
+                DiagnosticsLog.Error(DiagnosticsArea.Update,
+                    unattended ? "无人值守引擎更新" : "在线更新引擎",
+                    "失败", finalFooter, ex);
+                DiagnosticsLog.EndOperation(operationId, false, finalFooter);
+                if (onResult != null) onResult(false, finalFooter);
             }
             finally
             {
@@ -5064,6 +5412,7 @@ namespace BasaltLauncher
             basaltUpdateAvailable = false;
             RefreshUpdateNotice();
             ApplyBasaltVersionLabel();
+            RefreshRestoreEngineButton();
             updateButton.Invalidate();
         }
 
@@ -5087,27 +5436,35 @@ namespace BasaltLauncher
         }
 
         private void UpdateDownloadProgress(string tag, int percent, long received, long total,
-            bool slow)
+            bool slow, double bytesPerSecond = -1)
         {
             if (!updateInProgress)
             {
                 return;
             }
+            // The engine package is a single-connection download from one
+            // GitHub endpoint (no mirror, no parallel segments), so the only
+            // honest acceleration levers are a working proxy/accelerator and
+            // resuming after a drop. Show the measured speed so the user can
+            // tell a slow link from a stalled one.
+            string speedText = bytesPerSecond > 0
+                ? " · " + (bytesPerSecond / 1048576.0).ToString("0.0") + " MB/s"
+                : "";
             if (percent >= 0)
             {
                 updateButton.Text = "Basalt 下载 " + percent + "%";
                 detailLabel.Text = "更新包 " +
                     (received / 1048576.0).ToString("0.0") + " / " +
-                    (total <= 0 ? "?" : (total / 1048576.0).ToString("0.0")) + " MB";
+                    (total <= 0 ? "?" : (total / 1048576.0).ToString("0.0")) + " MB" + speedText;
             }
             else
             {
                 updateButton.Text = "Basalt 下载中…";
-                detailLabel.Text = "已下载 " + (received / 1048576.0).ToString("0.0") + " MB";
+                detailLabel.Text = "已下载 " + (received / 1048576.0).ToString("0.0") + " MB" + speedText;
             }
             if (slow)
             {
-                footerLabel.Text = "下载较慢。可换网络或开启加速后重试。";
+                footerLabel.Text = "下载较慢（单线程直连 GitHub）。可开启加速器/代理，或换网络后重试。";
                 footerLabel.ForeColor = Color.FromArgb(224, 158, 126);
             }
             else
@@ -5128,40 +5485,6 @@ namespace BasaltLauncher
             catch
             {
             }
-        }
-
-        private static string DescribeUpdateError(Exception exception)
-        {
-            Exception current = exception;
-            while (current != null)
-            {
-                if (current is TimeoutException)
-                {
-                    return "连接 GitHub 超时，请检查网络或加速器";
-                }
-                var web = current as WebException;
-                if (web != null)
-                {
-                    var response = web.Response as HttpWebResponse;
-                    if (response != null && response.StatusCode == HttpStatusCode.Forbidden)
-                    {
-                        return "GitHub API 请求受限（403，匿名限流）";
-                    }
-                    if (web.Status == WebExceptionStatus.Timeout)
-                    {
-                        return "连接 GitHub 超时";
-                    }
-                    if (web.Status == WebExceptionStatus.NameResolutionFailure ||
-                        web.Status == WebExceptionStatus.ConnectFailure ||
-                        web.Status == WebExceptionStatus.ProxyNameResolutionFailure)
-                    {
-                        return "网络不可达";
-                    }
-                    return "无法连接 GitHub";
-                }
-                current = current.InnerException;
-            }
-            return "无法读取 GitHub 更新信息";
         }
 
         private async Task ShowAgentConfigAsync()
@@ -6729,6 +7052,280 @@ namespace BasaltLauncher
                     "Auto-stop " + autoStopMinutes + "m");
         }
 
+        // Unattended update wiring. The policy is loaded once at startup and
+        // re-read after the dialog saves, so the background runner always sees
+        // the current scope and quiet-hours window.
+        private void LoadAutoUpdatePolicy()
+        {
+            autoUpdatePolicy = AutoUpdatePolicy.Load();
+            UpdateAutoUpdateButton();
+        }
+
+        /// <summary>
+        /// True when the latest updates\backup-* directory is complete enough
+        /// to restore from: an old\ directory, an install.txt manifest and at
+        /// least one restorable engine entry (bin or serve). Pure probe, no
+        /// side effects, so it is safe to call from the timer thread.
+        /// </summary>
+        internal static bool HasRestorableBackup(string root)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(root)) return false;
+                string updates = Path.Combine(root, "updates");
+                if (!Directory.Exists(updates)) return false;
+                DirectoryInfo latest = null;
+                foreach (DirectoryInfo candidate in
+                    new DirectoryInfo(updates).GetDirectories("backup-*"))
+                {
+                    if (latest == null ||
+                        string.CompareOrdinal(candidate.Name, latest.Name) > 0)
+                    {
+                        latest = candidate;
+                    }
+                }
+                if (latest == null) return false;
+                if (!Directory.Exists(Path.Combine(latest.FullName, "old"))) return false;
+                string manifest = Path.Combine(latest.FullName, "install.txt");
+                if (!File.Exists(manifest)) return false;
+                foreach (string line in File.ReadAllLines(manifest))
+                {
+                    string name = line.Trim();
+                    if (name.Length == 0) continue;
+                    if (!string.Equals(name, "bin", StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(name, "serve", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    string backupPath = Path.Combine(latest.FullName, "old", name);
+                    // An entry counts only when the backup actually carries
+                    // bytes for it: an empty old\bin (a directory that exists
+                    // but holds nothing) must not enable the restore button.
+                    if (File.Exists(backupPath) ||
+                        (Directory.Exists(backupPath) &&
+                         Directory.GetFiles(backupPath, "*",
+                             SearchOption.AllDirectories).Length > 0))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void RefreshRestoreEngineButton()
+        {
+            if (restoreEngineButton == null)
+            {
+                return;
+            }
+            restoreBackupAvailable = HasRestorableBackup(root);
+            restoreEngineButton.Enabled = restoreBackupAvailable &&
+                !restoreEngineRunning && !busy && !updateInProgress &&
+                !setupOpen && !launcherUpdateInProgress &&
+                !launcherUpdateCheckRunning;
+            restoreEngineButton.Text = restoreBackupAvailable
+                ? UiLanguage.T("恢复更新前引擎", "Restore previous engine")
+                : UiLanguage.T("恢复更新前引擎（无备份）", "Restore previous engine (no backup)");
+            restoreEngineButton.Invalidate();
+        }
+
+        /// <summary>
+        /// The one-click rollback the user asked for: bring the engine back to
+        /// the state saved before the last update, whatever happened since.
+        /// Stops the service if it runs, moves every replaced path back from
+        /// updates\backup-*\old, removes files the update introduced, then
+        /// restarts the service when it had been running. Models,
+        /// control_prefs.ini and the Ada config presets are never touched.
+        /// </summary>
+        private async Task RestoreEngineAsync()
+        {
+            if (restoreEngineRunning || busy || updateInProgress ||
+                setupOpen || launcherUpdateInProgress ||
+                launcherUpdateCheckRunning)
+            {
+                return;
+            }
+            if (!HasRestorableBackup(root))
+            {
+                footerLabel.ForeColor = Color.FromArgb(214, 150, 120);
+                footerLabel.Text = UiLanguage.T("没有可用的更新备份", "No update backup available");
+                return;
+            }
+
+            bool wasRunning = running;
+            if (!wasRunning && PortOpen())
+            {
+                int pid = FindPidByPort();
+                if (pid != 0)
+                {
+                    try
+                    {
+                        using (var listener = Process.GetProcessById(pid))
+                        {
+                            wasRunning = ServiceIdentity.Matches(listener, root);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            DialogResult confirm = MessageBox.Show(this,
+                wasRunning
+                    ? "将把引擎文件恢复到上一次更新前的状态。\n当前服务会先停止，恢复完成后自动重启。\n" +
+                      "模型文件、control_prefs.ini 和 Ada 配置预设不受影响。\n\n继续吗？"
+                    : "将把引擎文件恢复到上一次更新前的状态。\n模型文件、control_prefs.ini 和 Ada 配置预设不受影响。\n\n继续吗？",
+                "Basalt 控制台 · 恢复更新前引擎",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (confirm != DialogResult.Yes)
+            {
+                return;
+            }
+
+            restoreEngineRunning = true;
+            busy = true;
+            restoreEngineButton.Enabled = false;
+            string operationId = DiagnosticsLog.BeginOperation(DiagnosticsArea.Update,
+                "恢复更新前引擎", "备份目录 " + root);
+            bool ok = false;
+            string summary = "";
+            try
+            {
+                SetUpdateBusy("正在停止旧服务", "恢复更新前引擎文件…");
+                if (wasRunning)
+                {
+                    bool stopped = await StopServerInternalAsync();
+                    if (!stopped)
+                    {
+                        throw new InvalidOperationException(
+                            "无法停止 " + ServerEndpoint.Port + " 上的服务，恢复已取消");
+                    }
+                    running = false;
+                    loaded = false;
+                    requestBusy = false;
+                    SetStopped();
+                }
+
+                SetUpdateBusy("正在恢复引擎", "正在移动更新前的引擎文件…");
+                string lastMessage = "";
+                BasaltUpdater.RestorePrevious(root, delegate(string message)
+                {
+                    lastMessage = message;
+                    if (!IsDisposed)
+                    {
+                        try
+                        {
+                            BeginInvoke(new Action(delegate
+                            {
+                                detailLabel.Text = message;
+                            }));
+                        }
+                        catch
+                        {
+                        }
+                    }
+                });
+
+                localBasaltVersion = BasaltUpdateChecker.ReadLocalVersion(root) ?? localBasaltVersion;
+                RefreshRestoreEngineButton();
+                if (wasRunning)
+                {
+                    SetUpdateBusy("正在重启服务", "恢复完成，正在重新加载引擎…");
+                    bool restarted = await StartServerInternalAsync();
+                    if (restarted)
+                    {
+                        ok = true;
+                        summary = "已恢复更新前的引擎，服务已自动重启";
+                        footerLabel.ForeColor = Color.FromArgb(78, 211, 154);
+                    }
+                    else
+                    {
+                        ok = true;
+                        summary = "已恢复更新前的引擎，但服务启动失败，请点“启动服务”";
+                        footerLabel.ForeColor = Color.FromArgb(240, 166, 58);
+                    }
+                    footerLabel.Text = summary;
+                }
+                else
+                {
+                    ok = true;
+                    summary = "已恢复更新前的引擎；服务原本未运行";
+                    footerLabel.ForeColor = Color.FromArgb(78, 211, 154);
+                    footerLabel.Text = summary;
+                    SetStopped();
+                }
+                DiagnosticsLog.Info(DiagnosticsArea.Update, "恢复更新前引擎",
+                    "完成", summary + (string.IsNullOrWhiteSpace(lastMessage)
+                        ? "" : " · " + lastMessage));
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("restore previous engine failed: " + ex.Message);
+                footerLabel.ForeColor = Color.FromArgb(214, 150, 120);
+                footerLabel.Text = "恢复失败：" + ex.Message;
+                summary = "恢复失败：" + ex.Message;
+                DiagnosticsLog.Error(DiagnosticsArea.Update, "恢复更新前引擎",
+                    "失败", summary, ex);
+                SetError("恢复更新前引擎失败：" + ex.Message);
+            }
+            finally
+            {
+                DiagnosticsLog.EndOperation(operationId, ok, summary);
+                restoreEngineRunning = false;
+                busy = false;
+                updateInProgress = false;
+            }
+
+            try { await RefreshAsync(false, true, true); }
+            catch { }
+            RefreshRestoreEngineButton();
+            ApplyBasaltVersionLabel();
+            updateButton.Enabled = true;
+            launcherUpdateButton.Enabled = true;
+            updateButton.Invalidate();
+        }
+
+        private void UpdateAutoUpdateButton()
+        {
+            if (autoUpdateButton == null)
+            {
+                return;
+            }
+            autoUpdateButton.Text = AutoUpdatePolicy.Describe(autoUpdatePolicy);
+            autoUpdateButton.ForeColor = autoUpdatePolicy != null && autoUpdatePolicy.Enabled
+                ? Color.FromArgb(146, 178, 214)
+                : Color.FromArgb(146, 158, 172);
+            autoUpdateButton.Invalidate();
+        }
+
+        private void ShowAutoUpdateDialog()
+        {
+            if (autoUpdatePolicy == null)
+            {
+                autoUpdatePolicy = AutoUpdatePolicy.Load();
+            }
+            using (var dialog = new AutoUpdateForm(autoUpdatePolicy))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK)
+                {
+                    return;
+                }
+            }
+            LoadAutoUpdatePolicy();
+            DiagnosticsLog.Info(DiagnosticsArea.Update, "无人值守", "设置",
+                AutoUpdatePolicy.Describe(autoUpdatePolicy));
+            footerLabel.ForeColor = Color.FromArgb(88, 101, 116);
+            footerLabel.Text = autoUpdatePolicy != null && autoUpdatePolicy.Enabled
+                ? UiLanguage.T("已开启无人值守更新", "Unattended updates enabled")
+                : UiLanguage.T("已关闭无人值守更新", "Unattended updates disabled");
+        }
+
         private static string LauncherUpdateLabel()
         {
             return UiLanguage.T(
@@ -6913,7 +7510,9 @@ namespace BasaltLauncher
             UiLanguage.Apply(this);
             UpdateEndpointText();
             UpdateAutoStopButton();
+            UpdateAutoUpdateButton();
             UpdateLanShareButton();
+            RefreshRestoreEngineButton();
             if (gpuButton != null)
             {
                 gpuButton.Text = UiLanguage.T("多卡配置", "Multi-GPU");
@@ -9203,6 +9802,66 @@ namespace BasaltLauncher
             }
             return Version.TryParse(numeric, out version);
         }
+
+        /// <summary>
+        /// Maps an update-check / online-install exception to the one Chinese
+        /// sentence the footer shows. Lives here (not in ControlForm) so the
+        /// runtime checks can assert every branch without a form instance.
+        /// </summary>
+        internal static string DescribeUpdateError(Exception exception)
+        {
+            Exception current = exception;
+            // The deepest non-null exception in the chain. After the loop the
+            // walker has advanced past the last exception (current is null),
+            // so the firewall classification below reads this remembered
+            // value instead of the null loop variable.
+            Exception last = null;
+            while (current != null)
+            {
+                last = current;
+                if (current is TimeoutException)
+                {
+                    return "连接 GitHub 超时，请检查网络或加速器";
+                }
+                var web = current as WebException;
+                if (web != null)
+                {
+                    var response = web.Response as HttpWebResponse;
+                    if (response != null && response.StatusCode == HttpStatusCode.Forbidden)
+                    {
+                        return "GitHub API 请求受限（403，匿名限流）";
+                    }
+                    if (web.Status == WebExceptionStatus.Timeout)
+                    {
+                        return "连接 GitHub 超时";
+                    }
+                    if (web.Status == WebExceptionStatus.NameResolutionFailure ||
+                        web.Status == WebExceptionStatus.ConnectFailure ||
+                        web.Status == WebExceptionStatus.ProxyNameResolutionFailure)
+                    {
+                        return "网络不可达";
+                    }
+                    return "无法连接 GitHub";
+                }
+                current = current.InnerException;
+            }
+            // A firewall drop (HOTSPOT default Deny, or a NetLimiter rule that
+            // matched the wrong executable) surfaces as a generic socket
+            // failure, not a WebException. Keep the generic wording for
+            // anything we cannot classify, but make the firewall the first
+            // thing named: the user-facing "临时放行" flow silently resolved
+            // the wrong exe (basalt -> a Temp test dir, basalt*.exe -> the
+            // workspace copy), so the grant never covered the process that
+            // actually reaches GitHub.
+            if (last is SocketException ||
+                last is System.ComponentModel.Win32Exception ||
+                last is ObjectDisposedException ||
+                last is InvalidOperationException)
+            {
+                return "网络不可达（防火墙可能拦截了本程序，请放行 Basalt控制台.exe）";
+            }
+            return "无法读取 GitHub 更新信息";
+        }
     }
 
     internal sealed class BasaltPreparedUpdate
@@ -9285,9 +9944,13 @@ namespace BasaltLauncher
             "bin", "serve", "data", "docs", "tools"
         };
 
+        // v0.10.0 replaced requirements.txt with pyproject.toml + uv.lock, so
+        // both layouts are copied when present; Install skips whatever the
+        // package does not carry.
         private static readonly string[] PackageFiles =
         {
-            "README.md", "requirements.txt", "LICENSE", "THIRD_PARTY_LICENSES"
+            "README.md", "requirements.txt", "pyproject.toml", "uv.lock",
+            "LICENSE", "THIRD_PARTY_LICENSES"
         };
 
         public static BasaltPreparedUpdate Prepare(
@@ -9295,7 +9958,8 @@ namespace BasaltLauncher
             Action<int, long, long> progress, string target,
             Action<SetupProgressUpdate> dependencyProgress)
         {
-            return Prepare(tag, progress, target, dependencyProgress, CancellationToken.None);
+            return Prepare(tag, progress, target, dependencyProgress,
+                CancellationToken.None, null);
         }
 
         public static BasaltPreparedUpdate Prepare(
@@ -9303,6 +9967,16 @@ namespace BasaltLauncher
             Action<int, long, long> progress, string target,
             Action<SetupProgressUpdate> dependencyProgress,
             CancellationToken cancel)
+        {
+            return Prepare(tag, progress, target, dependencyProgress, cancel, null);
+        }
+
+        public static BasaltPreparedUpdate Prepare(
+            string tag,
+            Action<int, long, long> progress, string target,
+            Action<SetupProgressUpdate> dependencyProgress,
+            CancellationToken cancel,
+            Func<CancellationToken, BasaltReleaseAsset> assetProvider)
         {
             cancel.ThrowIfCancellationRequested();
             if (!BasaltUpdateChecker.IsAdaTag(tag))
@@ -9315,16 +9989,38 @@ namespace BasaltLauncher
                     "拒绝安装上游 " + tag + "：该包只含 Blackwell (sm_120) 内核，" +
                     "装上去会覆盖当前的 Ada (sm_89) 引擎。请使用 Basalt-Ada 的 -ada 版本。");
             }
-            BasaltReleaseAsset asset = BasaltUpdateChecker.FetchWindowsAsset(tag);
+            BasaltReleaseAsset asset = assetProvider != null
+                ? assetProvider(cancel)
+                : BasaltUpdateChecker.FetchWindowsAsset(tag);
             string staging = StagingDirectory(target);
             var prepared = new BasaltPreparedUpdate();
             Directory.CreateDirectory(staging);
 
             try
             {
+                // 下载成功后更新包保留在 updates\packages 下，后续手动更新
+                // 直接复用，不再重新下载（需求：不要清理下载的包）。
+                string retained = RetainedPackagePath(target, asset);
                 string zipPath = Path.Combine(staging, asset.FileName);
-                EnsureDownloadSpace(asset.Url, target);
-                DownloadFile(asset.Url, zipPath, progress, cancel);
+                bool downloaded = false;
+                if (File.Exists(retained) &&
+                    string.Equals(ComputeSha256(retained), asset.Sha256,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    File.Copy(retained, zipPath, true);
+                    DiagnosticsLog.Info(DiagnosticsArea.Update, "下载更新包",
+                        "复用已保留的更新包",
+                        asset.FileName + " · 校验一致，跳过下载 " +
+                        SetupFormat.Bytes(new FileInfo(retained).Length));
+                    if (progress != null) progress(100, new FileInfo(retained).Length,
+                        new FileInfo(retained).Length);
+                }
+                else
+                {
+                    long assetLength = EnsureDownloadSpace(asset.Url, target, cancel);
+                    DownloadUpdatePackage(asset, zipPath, progress, cancel);
+                    downloaded = true;
+                }
 
                 cancel.ThrowIfCancellationRequested();
                 string actualHash = ComputeSha256(zipPath);
@@ -9334,6 +10030,13 @@ namespace BasaltLauncher
                     throw new InvalidOperationException(
                         "更新包校验失败（SHA-256 不匹配），已取消升级");
                 }
+                // 校验通过后立即把完整更新包挪进保留区（updates\packages），
+                // 暂存目录只留解压产物。这样 Temp 里不再残留 80+MB 的 zip，
+                // 下次同版本更新直接命中保留区、跳过下载。
+                RetainUpdatePackage(target, asset, zipPath);
+                prepared.Tag = tag;
+                prepared.ZipPath = zipPath;
+                prepared.Sha256 = actualHash;
 
                 string extractRoot = Path.Combine(staging, "extract");
                 Directory.CreateDirectory(extractRoot);
@@ -9345,8 +10048,7 @@ namespace BasaltLauncher
                     throw new InvalidOperationException("更新包里没有找到 bin\\basalt.exe");
                 }
 
-                string packageRoot = Directory.GetParent(
-                    Directory.GetParent(engineExe).FullName).FullName;
+                string packageRoot = ResolvePackageRoot(extractRoot, engineExe);
                 if (!Directory.Exists(Path.Combine(packageRoot, "serve")))
                 {
                     throw new InvalidOperationException("更新包结构不完整，缺少 serve 目录");
@@ -9381,13 +10083,37 @@ namespace BasaltLauncher
                 {
                     if (Directory.Exists(staging))
                     {
-                        Directory.Delete(staging, true);
+                        // 下载已经完成时保留暂存目录：里面是完整的 zip 与
+                        // .part.meta，下一次点更新从这里续传或整包复用，
+                        // 不重新下载。校验/解压/环境阶段失败同样保留，
+                        // 只清理空壳（连 zip 都没有）的暂存。
+                        if (FileExistsInDirectory(staging, "*.zip"))
+                        {
+                            DiagnosticsLog.Info(DiagnosticsArea.Update, "保留更新包",
+                                "失败后保留下载", staging);
+                        }
+                        else
+                        {
+                            Directory.Delete(staging, true);
+                        }
                     }
                 }
                 catch
                 {
                 }
                 throw;
+            }
+        }
+
+        private static bool FileExistsInDirectory(string directory, string pattern)
+        {
+            try
+            {
+                return Directory.GetFiles(directory, pattern).Length > 0;
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -9406,15 +10132,211 @@ namespace BasaltLauncher
             }
         }
 
+        // 下载成功后保留的更新包放在引擎根目录（不是 Temp），用户可以直接
+        // 看到并手动复用。单个包约 86 MB，保留上限按最近 2 个约 180 MB：
+        // 当前版本 + 上一版本，足够覆盖“更新失败后回退重试”的场景。
+        private const long RetainedPackageBudgetBytes = 180L * 1024 * 1024;
+        private const int RetainedPackageLimit = 2;
+
+        internal static string RetainedPackagesDirectory(string target)
+        {
+            return Path.Combine(Path.GetFullPath(target ?? ""), "updates", "packages");
+        }
+
+        private static string RetainedPackagePath(string target, BasaltReleaseAsset asset)
+        {
+            return Path.Combine(RetainedPackagesDirectory(target), asset.FileName);
+        }
+
+        /// <summary>
+        /// 下载成功后把更新包挪进保留区。保留区的文件是下载完成后的权威
+        /// 副本：下一次同一版本的更新先在这里校验 SHA-256，一致就直接复用，
+        /// 不再走网络。失败、取消或校验不通过都不会写入这里。
+        /// 复制成功后删除暂存里的 zip，避免 Temp 残留 80+MB 占用空间。
+        /// </summary>
+        private static void RetainUpdatePackage(string target, BasaltReleaseAsset asset,
+            string zipPath)
+        {
+            try
+            {
+                string directory = RetainedPackagesDirectory(target);
+                Directory.CreateDirectory(directory);
+                string retained = RetainedPackagePath(target, asset);
+                if (string.Equals(Path.GetFullPath(retained),
+                    Path.GetFullPath(zipPath), StringComparison.OrdinalIgnoreCase))
+                {
+                    PruneRetainedPackages(target, null);
+                    return;
+                }
+                File.Copy(zipPath, retained, true);
+                DiagnosticsLog.Info(DiagnosticsArea.Update, "保留更新包",
+                    "已保留", asset.FileName + " · " +
+                    SetupFormat.Bytes(new FileInfo(retained).Length) +
+                    " · 下次同版本更新直接复用，不再下载");
+                // 保留区已有权威副本，暂存里的 zip 不再需要：删除它，
+                // 解压与安装继续用 zipPath 读取（保留区是独立副本）。
+                try { File.Delete(zipPath); }
+                catch { /* 删除失败不影响更新 */ }
+                PruneRetainedPackages(target, retained);
+            }
+            catch (Exception ex)
+            {
+                // 保留是优化，不是前置条件：保留失败时更新照常继续。
+                DiagnosticsLog.Warn(DiagnosticsArea.Update, "保留更新包",
+                    "保留失败", asset.FileName, ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// 保留区按 LRU 收敛：总大小超过预算或数量超过上限时，先删最旧的。
+        /// 永远不删刚刚保留（或刚刚复用）的那一个。
+        /// </summary>
+        private static void PruneRetainedPackages(string target, string keep)
+        {
+            try
+            {
+                string directory = RetainedPackagesDirectory(target);
+                if (!Directory.Exists(directory)) return;
+                var files = new DirectoryInfo(directory).GetFiles("*.zip");
+                if (files.Length == 0) return;
+                long total = 0;
+                foreach (FileInfo file in files) total += file.Length;
+                if (files.Length <= RetainedPackageLimit &&
+                    total <= RetainedPackageBudgetBytes)
+                {
+                    return;
+                }
+                Array.Sort(files, delegate(FileInfo a, FileInfo b)
+                {
+                    return a.LastWriteTimeUtc.CompareTo(b.LastWriteTimeUtc);
+                });
+                foreach (FileInfo file in files)
+                {
+                    if (total <= RetainedPackageBudgetBytes &&
+                        files.Length <= RetainedPackageLimit)
+                    {
+                        break;
+                    }
+                    if (keep != null &&
+                        string.Equals(Path.GetFullPath(file.FullName),
+                            Path.GetFullPath(keep), StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        long size = file.Length;
+                        file.Delete();
+                        total -= size;
+                        DiagnosticsLog.Info(DiagnosticsArea.Update, "保留更新包",
+                            "清理旧包", file.Name + " · " + SetupFormat.Bytes(size));
+                    }
+                    catch (Exception ex)
+                    {
+                        DiagnosticsLog.Warn(DiagnosticsArea.Update, "保留更新包",
+                            "清理旧包失败", file.Name, ex.Message);
+                    }
+                }
+            }
+            catch
+            {
+                // 收敛失败不影响更新本身。
+            }
+        }
+
+        /// <summary>
+        /// 列出保留区里当前可用的更新包（按修改时间从新到旧），供界面展示
+        /// “已保留的更新包”。纯读取，不改变任何状态。
+        /// </summary>
+        internal static List<KeyValuePair<string, long>> RetainedUpdatePackages(string target)
+        {
+            var result = new List<KeyValuePair<string, long>>();
+            try
+            {
+                string directory = RetainedPackagesDirectory(target);
+                if (!Directory.Exists(directory)) return result;
+                foreach (FileInfo file in new DirectoryInfo(directory).GetFiles("*.zip"))
+                {
+                    result.Add(new KeyValuePair<string, long>(file.Name, file.Length));
+                }
+                result.Sort(delegate(KeyValuePair<string, long> a,
+                    KeyValuePair<string, long> b)
+                {
+                    try
+                    {
+                        DateTime left = File.GetLastWriteTimeUtc(
+                            Path.Combine(directory, a.Key));
+                        DateTime right = File.GetLastWriteTimeUtc(
+                            Path.Combine(directory, b.Key));
+                        return right.CompareTo(left);
+                    }
+                    catch
+                    {
+                        return string.CompareOrdinal(a.Key, b.Key);
+                    }
+                });
+            }
+            catch
+            {
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// 官方 ZIP 解出来带一层包装目录（如
+        /// basalt-v0.7.2-ada.8-windows-x64\）。引擎 exe 在
+        /// 包装目录\bin\basalt.exe，直接取 exe 上两级会拿到包装目录本身，
+        /// 于是依赖清单落在它的上一级，更新在“创建 Python 环境”一步失败。
+        /// 这里从引擎 exe 往上找：找到带 serve\ 与依赖清单
+        /// （requirements.txt 或 pyproject.toml）的最低层目录才是包根；
+        /// 一路向上都不满足时退回 exe 上两级，让后续结构检查给出更明确报错。
+        /// </summary>
+        internal static string ResolvePackageRoot(string extractRoot, string engineExe)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(engineExe) &&
+                    !string.IsNullOrWhiteSpace(extractRoot))
+                {
+                    string rootFull = Path.GetFullPath(extractRoot)
+                        .TrimEnd(Path.DirectorySeparatorChar) +
+                        Path.DirectorySeparatorChar;
+                    DirectoryInfo current = new DirectoryInfo(
+                        Path.GetDirectoryName(engineExe));
+                    while (current != null)
+                    {
+                        string full = current.FullName;
+                        if (!full.StartsWith(rootFull,
+                            StringComparison.OrdinalIgnoreCase))
+                        {
+                            break;
+                        }
+                        if (Directory.Exists(Path.Combine(full, "serve")) &&
+                            RuntimeEnvironment.HasDependencyManifest(full))
+                        {
+                            return full;
+                        }
+                        current = current.Parent;
+                    }
+                }
+            }
+            catch
+            {
+                // 解析异常时退回默认的两级，交给后续结构检查报错。
+            }
+            return Directory.GetParent(Directory.GetParent(engineExe).FullName).FullName;
+        }
+
         public static void DiscardStaging(string target)
         {
             try
             {
                 string staging = StagingDirectory(target);
-                if (Directory.Exists(staging))
-                {
-                    Directory.Delete(staging, true);
-                }
+                if (!Directory.Exists(staging)) return;
+                // 下载完成的包保留给用户手动复用；只清理没有完整 zip 的
+                // 空壳暂存（例如用户中途取消且下载尚未完成）。
+                if (FileExistsInDirectory(staging, "*.zip")) return;
+                Directory.Delete(staging, true);
             }
             catch
             {
@@ -9500,7 +10422,109 @@ namespace BasaltLauncher
             {
             }
             BasaltUpdateChecker.WriteBuildMarker(root, prepared.Tag);
-            if (progress != null) progress("引擎文件替换完成");
+            if (progress != null) progress("引擎文件替换完成 · 备份已保留");
+        }
+
+        /// <summary>
+        /// Restores the engine to the state saved before the last update. The
+        /// install pipeline keeps the pre-update copy of every replaced file in
+        /// updates\backup-&lt;id&gt;\old, so a failed (or unwelcome) update can be
+        /// rolled back with one action: every replaced path is moved back and
+        /// the files that came with the update are removed. Models,
+        /// control_prefs.ini and the Ada config presets are never touched.
+        /// </summary>
+        public static bool RestorePrevious(string root, Action<string> progress)
+        {
+            string updates = Path.Combine(root, "updates");
+            if (!Directory.Exists(updates))
+            {
+                throw new DirectoryNotFoundException(
+                    "找不到更新备份目录 " + updates);
+            }
+            var backups = new DirectoryInfo(updates).GetDirectories("backup-*");
+            DirectoryInfo latest = null;
+            foreach (DirectoryInfo candidate in backups)
+            {
+                if (latest == null ||
+                    string.CompareOrdinal(candidate.Name, latest.Name) > 0)
+                {
+                    latest = candidate;
+                }
+            }
+            if (latest == null)
+            {
+                throw new DirectoryNotFoundException(
+                    "更新备份目录中没有可用的备份");
+            }
+            string old = Path.Combine(latest.FullName, "old");
+            string manifest = Path.Combine(latest.FullName, "install.txt");
+            if (!Directory.Exists(old) || !File.Exists(manifest))
+            {
+                throw new InvalidDataException(
+                    "备份 " + latest.Name + " 不完整，无法恢复");
+            }
+
+            using (var gate = new FileStream(Path.Combine(updates, "install.lock"),
+                    FileMode.OpenOrCreate, FileAccess.Write, FileShare.None))
+            {
+                string incoming = Path.Combine(latest.FullName, "new");
+                string restoring = Path.Combine(latest.FullName, "restoring");
+                if (Directory.Exists(restoring))
+                {
+                    Directory.Delete(restoring, true);
+                }
+                Directory.CreateDirectory(restoring);
+                var restored = new List<string>();
+                try
+                {
+                    foreach (string line in File.ReadAllLines(manifest))
+                    {
+                        string name = line.Trim();
+                        if (name.Length == 0) continue;
+                        if (progress != null) progress("正在恢复 " + name);
+                        string backupPath = Path.Combine(old, name);
+                        if (!Directory.Exists(backupPath) && !File.Exists(backupPath))
+                        {
+                            // This path did not exist before the update: the
+                            // update introduced it, so remove the new copy and
+                            // leave nothing behind.
+                            string current = Path.Combine(root, name);
+                            if (Directory.Exists(current)) Directory.Delete(current, true);
+                            else if (File.Exists(current)) File.Delete(current);
+                            continue;
+                        }
+                        string currentPath = Path.Combine(root, name);
+                        if (Directory.Exists(currentPath) || File.Exists(currentPath))
+                        {
+                            MoveEntry(currentPath, Path.Combine(restoring, name));
+                        }
+                        MoveEntry(backupPath, currentPath);
+                        restored.Add(name);
+                    }
+                    if (!restored.Contains("bin") && !restored.Contains("serve"))
+                    {
+                        throw new InvalidDataException("备份中没有 bin 或 serve，无法恢复引擎。");
+                    }
+                    string release = Path.Combine(latest.FullName, "release.txt");
+                    if (File.Exists(release))
+                    {
+                        string[] lines = File.ReadAllLines(release);
+                        if (lines.Length > 0)
+                        {
+                            BasaltUpdateChecker.WriteBuildMarker(root, lines[0].Trim());
+                        }
+                    }
+                    Directory.Delete(restoring, true);
+                    if (progress != null) progress("已恢复更新前的引擎文件");
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    try { RollBack(root, Path.Combine(latest.FullName, "restoring")); }
+                    catch { }
+                    throw new IOException("恢复失败，已尽量还原：" + ex.Message, ex);
+                }
+            }
         }
 
         private static void MoveEntry(string from, string to)
@@ -9593,7 +10617,14 @@ namespace BasaltLauncher
             }
         }
 
-        private static void EnsureDownloadSpace(string url, string target)
+        /// <summary>
+        /// Resolves the package size with a HEAD request and checks that the
+        /// target drive can hold download + extract + headroom. Returns the
+        /// asset size when known (-1 otherwise); the value feeds the update
+        /// progress bar so the percentage reflects real bytes.
+        /// </summary>
+        private static long EnsureDownloadSpace(string url, string target,
+            CancellationToken cancel)
         {
             try
             {
@@ -9603,14 +10634,16 @@ namespace BasaltLauncher
                 request.AllowAutoRedirect = true;
                 request.Timeout = 20000;
                 request.ReadWriteTimeout = 30000;
+                cancel.ThrowIfCancellationRequested();
+                using (cancel.Register(request.Abort))
                 using (var response = (HttpWebResponse)request.GetResponse())
                 {
                     long length = response.ContentLength;
-                    if (length <= 0) return;
+                    if (length <= 0) return -1;
                     string volume = Path.GetPathRoot(Path.GetFullPath(target));
-                    if (string.IsNullOrWhiteSpace(volume)) return;
+                    if (string.IsNullOrWhiteSpace(volume)) return length;
                     var drive = new DriveInfo(volume);
-                    if (!drive.IsReady) return;
+                    if (!drive.IsReady) return length;
                     long required = length * 2 + 256L * 1024L * 1024L;
                     if (drive.AvailableFreeSpace < required)
                     {
@@ -9620,9 +10653,14 @@ namespace BasaltLauncher
                             "当前可用 " +
                             (drive.AvailableFreeSpace / 1024.0 / 1024.0).ToString("0") + " MB。");
                     }
+                    return length;
                 }
             }
             catch (IOException)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
             {
                 throw;
             }
@@ -9630,20 +10668,67 @@ namespace BasaltLauncher
             {
                 // HEAD may be blocked; the install step checks again with the
                 // real extracted package.
+                return -1;
             }
         }
 
-        private static void DownloadFile(
-            string url,
-            string destination,
-            Action<int, long, long> progress,
-            CancellationToken cancel)
+        /// <summary>
+        /// Streams one update package from its single GitHub endpoint into
+        /// <paramref name="destination"/>, resuming from any partial file via
+        /// Range. The progress callback receives the package size resolved by
+        /// <see cref="EnsureDownloadSpace"/> so the UI percentage is real.
+        /// A dropped connection retries with resume instead of failing: a GB
+        /// sized asset must not be lost to one flaky transfer.
+        /// </summary>
+        internal static void DownloadUpdatePackage(BasaltReleaseAsset asset,
+            string destination, Action<int, long, long> progress,
+            CancellationToken cancel, long total = -1,
+            int connectTimeoutMs = 60000, int readWriteTimeoutMs = 180000)
+        {
+            if (asset == null) throw new ArgumentNullException("asset");
+            const int MaxAttempts = 3;
+            Exception lastError = null;
+            for (int attempt = 1; attempt <= MaxAttempts; attempt++)
+            {
+                cancel.ThrowIfCancellationRequested();
+                try
+                {
+                    long received = DownloadUpdatePackageOnce(asset.Url, destination,
+                        progress, cancel, total, connectTimeoutMs, readWriteTimeoutMs);
+                    if (progress != null)
+                    {
+                        progress(100, received, total > 0 ? total : received);
+                    }
+                    return;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex;
+                    if (attempt >= MaxAttempts) break;
+                    DiagnosticsLog.Warn(DiagnosticsArea.Update, "下载更新包",
+                        "第 " + attempt + " 次尝试中断",
+                        "将从断点续传重试",
+                        asset.FileName + " · " + ex.Message);
+                    Thread.Sleep(800);
+                }
+            }
+            throw new IOException("更新包下载失败（已重试 " + MaxAttempts + " 次）：" +
+                (lastError != null ? lastError.Message : "未知错误"), lastError);
+        }
+
+        private static long DownloadUpdatePackageOnce(string url, string destination,
+            Action<int, long, long> progress, CancellationToken cancel, long total,
+            int connectTimeoutMs, int readWriteTimeoutMs)
         {
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.UserAgent = "Basalt-Control-Panel/3.0";
             request.AllowAutoRedirect = true;
-            request.Timeout = 60000;
-            request.ReadWriteTimeout = 180000;
+            request.Timeout = connectTimeoutMs;
+            request.ReadWriteTimeout = readWriteTimeoutMs;
 
             cancel.ThrowIfCancellationRequested();
             long existing = 0;
@@ -9674,13 +10759,14 @@ namespace BasaltLauncher
                            resuming ? FileMode.Append : FileMode.Create,
                            FileAccess.Write, FileShare.None))
                 {
-                    long total = response.ContentLength >= 0
+                    long streamTotal = response.ContentLength >= 0
                         ? response.ContentLength + existing
                         : -1;
+                    if (total > 0) streamTotal = total;
                     long received = existing;
                     int lastPercent = -1;
                     long lastReport = Environment.TickCount;
-                    byte[] buffer = new byte[128 * 1024];
+                    byte[] buffer = new byte[256 * 1024];
                     int count;
                     while ((count = input.Read(buffer, 0, buffer.Length)) > 0)
                     {
@@ -9689,8 +10775,8 @@ namespace BasaltLauncher
                         received += count;
                         if (progress != null)
                         {
-                            int percent = total > 0
-                                ? (int)Math.Min(100, received * 100 / total)
+                            int percent = streamTotal > 0
+                                ? (int)Math.Min(100, received * 100 / streamTotal)
                                 : -1;
                             // Report on percent changes and at least every 400 ms so
                             // the UI can measure speed and flag slow downloads.
@@ -9699,14 +10785,11 @@ namespace BasaltLauncher
                             {
                                 lastPercent = percent;
                                 lastReport = now;
-                                progress(percent, received, total);
+                                progress(percent, received, streamTotal);
                             }
                         }
                     }
-                    if (progress != null && lastPercent != 100)
-                    {
-                        progress(100, received, total > 0 ? total : received);
-                    }
+                    return received;
                 }
             }
         }

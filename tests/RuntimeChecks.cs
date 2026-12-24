@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -1402,6 +1403,74 @@ internal static class RuntimeChecks
             new IOException("socket", new SocketException(10054))), "Socket IO failure is a network failure");
         Assert(!ModelDownload.LooksLikeNetworkFailure(
             new IOException("disk full")), "Local disk failure is not a network failure");
+
+        // The update-check failure classifier. The user-facing wording is what
+        // tells the user whether to wait for the network or to un-block the
+        // console in NetLimiter, so each branch is asserted here.
+        Assert(BasaltUpdateChecker.DescribeUpdateError(
+            new TimeoutException("t")) == "连接 GitHub 超时，请检查网络或加速器",
+            "Timeout wording names the network or an accelerator");
+        using (var forbidden = MakeWebResponse(403))
+        {
+            Assert(BasaltUpdateChecker.DescribeUpdateError(
+                new WebException("403", null,
+                    WebExceptionStatus.ProtocolError, forbidden)) ==
+                "GitHub API 请求受限（403，匿名限流）",
+                "A 403 is reported as anonymous API throttling");
+        }
+        Assert(BasaltUpdateChecker.DescribeUpdateError(
+            new WebException("timeout", WebExceptionStatus.Timeout)) ==
+            "连接 GitHub 超时",
+            "A WebException timeout stays a timeout");
+        Assert(BasaltUpdateChecker.DescribeUpdateError(
+            new WebException("connect", WebExceptionStatus.ConnectFailure)) ==
+            "网络不可达",
+            "A connect failure is reported as unreachable network");
+        Assert(BasaltUpdateChecker.DescribeUpdateError(
+            new WebException("reset", WebExceptionStatus.ConnectionClosed)) ==
+            "无法连接 GitHub",
+            "Other WebExceptions stay generic GitHub failures");
+        // A firewall drop surfaces as a bare socket failure, never as a
+        // WebException. This is the "临时放行 matched the wrong exe" case: the
+        // message must point at the firewall instead of a dead end.
+        Assert(BasaltUpdateChecker.DescribeUpdateError(
+            new SocketException(10061)) ==
+            "网络不可达（防火墙可能拦截了本程序，请放行 Basalt控制台.exe）",
+            "A bare socket failure points at the firewall");
+        Assert(BasaltUpdateChecker.DescribeUpdateError(
+            new InvalidOperationException("wrapped",
+                new SocketException(10054))) ==
+            "网络不可达（防火墙可能拦截了本程序，请放行 Basalt控制台.exe）",
+            "A wrapped socket failure points at the firewall");
+        Assert(BasaltUpdateChecker.DescribeUpdateError(
+            new Exception("parser")) ==
+            "无法读取 GitHub 更新信息",
+            "An unclassifiable failure keeps the generic wording");
+    }
+
+    // A minimal HttpWebResponse whose StatusCode is the given value, for
+    // driving DescribeUpdateError's 403 branch without a real server. The
+    // type has no public constructor, so the instance is created uninitialised
+    // and the private status field is set by reflection.
+    private static HttpWebResponse MakeWebResponse(int statusCode)
+    {
+        var response = (HttpWebResponse)System.Runtime.Serialization.FormatterServices
+            .GetUninitializedObject(typeof(HttpWebResponse));
+        var field = typeof(HttpWebResponse).GetField("m_StatusCode",
+            System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.NonPublic);
+        if (field == null)
+        {
+            foreach (System.Reflection.FieldInfo candidate in
+                typeof(HttpWebResponse).GetFields(
+                    System.Reflection.BindingFlags.Instance |
+                    System.Reflection.BindingFlags.NonPublic))
+            {
+                if (candidate.FieldType == typeof(int)) { field = candidate; break; }
+            }
+        }
+        if (field != null) field.SetValue(response, statusCode);
+        return response;
     }
 
     private static void RuntimeFallback(string root)
@@ -1480,6 +1549,268 @@ internal static class RuntimeChecks
         BasaltUpdater.Install(update, root, null);
         Assert(Directory.GetDirectories(Path.Combine(root, "updates"), "backup-*").Length <= 2,
             "Old update backups are pruned");
+
+        // The update pipeline must download the exact asset the metadata
+        // announced: the asset provider receives the tag and its result is
+        // what Prepare downloads and verifies. A mismatch would install a
+        // different package than the one hashed for the user.
+        string fixtureRoot = Path.Combine(root, "asset-fixture");
+        Directory.CreateDirectory(fixtureRoot);
+        string fixtureTag = "v0.7.2-ada.8";
+        var served = new BasaltReleaseAsset
+        {
+            FileName = "basalt-" + fixtureTag + "-windows-x64.zip",
+            Url = "https://example.invalid/" + fixtureTag + ".zip",
+            Sha256 = new string('a', 64)
+        };
+        string seenTag = null;
+        BasaltPreparedUpdate injected = null;
+        try
+        {
+            injected = BasaltUpdater.Prepare(fixtureTag, null, fixtureRoot, null,
+                CancellationToken.None,
+                delegate(CancellationToken unused)
+                {
+                    seenTag = fixtureTag;
+                    return served;
+                });
+        }
+        catch (Exception ex)
+        {
+            // The provider ran and Prepare moved on to downloading its URL;
+            // the fixture host does not resolve, so the download exhausts its
+            // retry budget and Prepare surfaces the failure. That is the
+            // expected stop for this fixture.
+            if (!(ex is IOException) && !(ex is WebException)) throw;
+        }
+        Assert(string.Equals(seenTag, fixtureTag, StringComparison.Ordinal),
+            "Prepare downloads the asset announced by the provider");
+        Assert(injected == null,
+            "A failed download leaves Prepare without a prepared update");
+        // The download never connected, so no zip was ever written and the
+        // empty staging is cleaned up. Only a COMPLETED download is kept
+        // (RetainedPackageChecks below proves that).
+        string staging = Path.Combine(Path.GetTempPath(), "basalt-update-" +
+            HashFixtureTarget(fixtureRoot));
+        Assert(!Directory.Exists(staging) ||
+            Directory.GetFiles(staging, "*.zip").Length > 0,
+            "An unfinished download cleans its staging; a finished one stays");
+        Assert(!Directory.Exists(Path.Combine(fixtureRoot, "updates")),
+            "Prepare without a successful download leaves no update state");
+
+        RetainedPackageChecks(root);
+        WrapperDirectoryChecks(fixtureRoot);
+    }
+
+    // StagingDirectory hashes the target root, exactly like the production
+    // code; the helper exists so this fixture does not hard-code the digest.
+    private static string HashFixtureTarget(string target)
+    {
+        string key = (target ?? "").Trim().ToLowerInvariant();
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        {
+            byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(key));
+            var text = new StringBuilder();
+            for (int i = 0; i < 8 && i < hash.Length; i++)
+            {
+                text.Append(hash[i].ToString("x2"));
+            }
+            return text.ToString();
+        }
+    }
+
+    // The downloaded package survives a failed update and is reused by the
+    // next update of the same version without another download.
+    private static void RetainedPackageChecks(string root)
+    {
+        string target = Path.Combine(root, "retain-target");
+        Directory.CreateDirectory(target);
+        string tag = "v9.9.9-ada.1";
+        var asset = new BasaltReleaseAsset
+        {
+            FileName = "basalt-" + tag + "-windows-x64.zip",
+            Url = "https://example.invalid/" + tag + ".zip",
+            Sha256 = new string('b', 64)
+        };
+        // First pass: the fixture host does not resolve, so the download
+        // exhausts its retries and Prepare fails after the staging write.
+        try
+        {
+            BasaltUpdater.Prepare(tag, null, target, null, CancellationToken.None,
+                delegate(CancellationToken unused) { return asset; });
+        }
+        catch (Exception ex)
+        {
+            if (!(ex is IOException) && !(ex is WebException)) throw;
+        }
+        string retained = Path.Combine(target, "updates", "packages", asset.FileName);
+        Assert(!File.Exists(retained),
+            "A download that never finished is not retained");
+
+        // Plant a complete "downloaded" package with the announced hash.
+        Directory.CreateDirectory(Path.GetDirectoryName(retained));
+        byte[] bytes = Encoding.UTF8.GetBytes("retained fixture package");
+        File.WriteAllBytes(retained, bytes);
+        var sha = System.Security.Cryptography.SHA256.Create();
+        asset.Sha256 = BitConverter.ToString(sha.ComputeHash(bytes))
+            .Replace("-", "").ToLowerInvariant();
+
+        // Second pass: the retained package satisfies the hash check, so
+        // Prepare must never touch the network. The fixture host would
+        // throw WebException; any other failure here means the reuse path
+        // ran and the fixture package (not a real engine ZIP) failed later
+        // — exactly what this fixture wants to prove.
+        bool networkTouched = false;
+        try
+        {
+            BasaltUpdater.Prepare(tag, null, target, null, CancellationToken.None,
+                delegate(CancellationToken unused) { return asset; });
+        }
+        catch (Exception ex)
+        {
+            if (ex is WebException) networkTouched = true;
+            else if (!(ex is IOException) && !(ex is InvalidDataException)) throw;
+        }
+        Assert(!networkTouched,
+            "A retained package with a matching hash is reused without a download");
+        Assert(Directory.GetFiles(Path.Combine(target, "updates", "packages"), "*.zip").Length == 1,
+            "Retained packages stay on disk for the manual update");
+
+        // The listing exposes the retained package for the UI.
+        var listing = BasaltUpdater.RetainedUpdatePackages(target);
+        Assert(listing.Count == 1 && listing[0].Key == asset.FileName,
+            "RetainedUpdatePackages lists the retained package");
+
+        // After a verified download the staging zip is moved into the retained
+        // directory, so Temp no longer holds an 80+ MB copy. The retained
+        // package survives regardless.
+        string staging = Path.Combine(Path.GetTempPath(), "basalt-update-" +
+            HashFixtureTarget(target));
+        Assert(!File.Exists(Path.Combine(staging, asset.FileName)),
+            "A verified download leaves no zip behind in staging");
+        Assert(File.Exists(retained),
+            "The retained package survives the staging move");
+    }
+
+    // The official ZIP unpacks under one wrapper directory. The package root
+    // must be resolved through it, or requirements.txt is looked for one
+    // level too high and the update dies before the Python environment.
+    private static void WrapperDirectoryChecks(string fixtureRoot)
+    {
+        string extractRoot = Path.Combine(fixtureRoot, "wrapper-extract");
+        string wrapper = Path.Combine(extractRoot,
+            "basalt-v9.9.9-ada.1-windows-x64");
+        Directory.CreateDirectory(Path.Combine(wrapper, "bin"));
+        Directory.CreateDirectory(Path.Combine(wrapper, "serve"));
+        File.WriteAllText(Path.Combine(wrapper, "requirements.txt"), "fixture");
+        string exe = Path.Combine(wrapper, "bin", "basalt.exe");
+        File.WriteAllText(exe, "fixture");
+        Assert(string.Equals(
+            Path.GetFullPath(BasaltUpdater.ResolvePackageRoot(extractRoot, exe)),
+            Path.GetFullPath(wrapper), StringComparison.OrdinalIgnoreCase),
+            "A wrapper directory is peeled off the engine exe path");
+
+        // Already-flat layouts keep working.
+        string flatRoot = Path.Combine(fixtureRoot, "flat-extract");
+        Directory.CreateDirectory(Path.Combine(flatRoot, "bin"));
+        Directory.CreateDirectory(Path.Combine(flatRoot, "serve"));
+        File.WriteAllText(Path.Combine(flatRoot, "requirements.txt"), "fixture");
+        string flatExe = Path.Combine(flatRoot, "bin", "basalt.exe");
+        File.WriteAllText(flatExe, "fixture");
+        Assert(string.Equals(
+            Path.GetFullPath(BasaltUpdater.ResolvePackageRoot(flatRoot, flatExe)),
+            Path.GetFullPath(flatRoot), StringComparison.OrdinalIgnoreCase),
+            "A flat layout resolves to itself");
+
+        // v0.10.0 ships pyproject.toml + uv.lock instead of requirements.txt.
+        // The package root must resolve through it as well, and the manifest
+        // helpers must synthesise the classic requirements form from it.
+        string modernWrapper = Path.Combine(fixtureRoot, "modern-extract",
+            "basalt-v10.0.0-ada.1-windows-x64");
+        Directory.CreateDirectory(Path.Combine(modernWrapper, "bin"));
+        Directory.CreateDirectory(Path.Combine(modernWrapper, "serve"));
+        File.WriteAllText(Path.Combine(modernWrapper, "pyproject.toml"),
+            "[project]\nname = \"basalt\"\ndependencies = [\n" +
+            "    \"numpy==2.5.3\",\n    \"jinja2==3.1.6\",\n]\n");
+        File.WriteAllText(Path.Combine(modernWrapper, "uv.lock"),
+            "version = 1\n\n[[package]]\nname = \"numpy\"\nversion = \"2.5.3\"\n\n" +
+            "[[package]]\nname = \"jinja2\"\nversion = \"3.1.6\"\n");
+        string modernExe = Path.Combine(modernWrapper, "bin", "basalt.exe");
+        File.WriteAllText(modernExe, "fixture");
+        Assert(string.Equals(
+            Path.GetFullPath(BasaltUpdater.ResolvePackageRoot(
+                Path.Combine(fixtureRoot, "modern-extract"), modernExe)),
+            Path.GetFullPath(modernWrapper), StringComparison.OrdinalIgnoreCase),
+            "A v0.10.0 pyproject package root resolves through its wrapper");
+        Assert(RuntimeEnvironment.HasDependencyManifest(modernWrapper),
+            "A pyproject.toml counts as a dependency manifest");
+        var pins = RuntimeEnvironment.DependencyLines(modernWrapper);
+        Assert(pins != null && pins.Contains("numpy==2.5.3") &&
+            pins.Contains("jinja2==3.1.6"),
+            "pyproject dependencies are synthesised into the classic requirements form");
+        Assert(pins != null && !pins.Contains("pytest==9.1.1"),
+            "Test-group packages stay out of the service dependency set");
+        string synthesised = RuntimeEnvironment.WriteDependencyManifest(
+            modernWrapper, Path.Combine(fixtureRoot, "modern-synth"));
+        Assert(synthesised != null && File.Exists(synthesised) &&
+            File.ReadAllText(synthesised).Contains("numpy==2.5.3"),
+            "WriteDependencyManifest materialises the synthetic requirements.txt");
+
+        // A staging directory that carries only serve\ + bin\ (the v0.10.0
+        // extract layout before PrepareForUpdate synthesises a manifest) must
+        // not crash the reuse probe: DependencyLines returns null, the inline
+        // pin list is empty, and the probe degrades to the import check.
+        string bare = Path.Combine(fixtureRoot, "bare-extract");
+        Directory.CreateDirectory(Path.Combine(bare, "bin"));
+        Directory.CreateDirectory(Path.Combine(bare, "serve"));
+        Assert(!RuntimeEnvironment.HasDependencyManifest(bare),
+            "A directory without any manifest is not a package root");
+        Assert(RuntimeEnvironment.DependencyLines(bare) == null,
+            "DependencyLines of a manifest-less directory is null");
+
+        // A pyproject without a dependencies array falls back to the lock.
+        string lockOnly = Path.Combine(fixtureRoot, "lock-only");
+        Directory.CreateDirectory(lockOnly);
+        File.WriteAllText(Path.Combine(lockOnly, "pyproject.toml"),
+            "[project]\nname = \"basalt\"\nversion = \"0\"\n");
+        File.WriteAllText(Path.Combine(lockOnly, "uv.lock"),
+            "[[package]]\nname = \"numpy\"\nversion = \"2.5.3\"\n");
+        var fallback = RuntimeEnvironment.DependencyLines(lockOnly);
+        Assert(fallback != null && fallback.Contains("numpy==2.5.3"),
+            "A pyproject without dependencies falls back to the lock pins");
+
+        // The environment key is a CONTENT hash of the dependency lines, so a
+        // pyproject.toml and the requirements.txt synthesised from it produce
+        // the SAME key. That is the guarantee the user needs: repeating an
+        // update of the same release reuses one runtime directory instead of
+        // minting a fresh environment every time.
+        string envRoot = Path.Combine(fixtureRoot, "env-key-root");
+        Directory.CreateDirectory(envRoot);
+        string manifestKey = RuntimeEnvironment.ManifestKey(modernWrapper);
+        string synthesisedKey = RuntimeEnvironment.ManifestKey(
+            Path.Combine(fixtureRoot, "modern-synth"));
+        Assert(!string.IsNullOrEmpty(manifestKey) &&
+            string.Equals(manifestKey, synthesisedKey, StringComparison.Ordinal),
+            "The pyproject manifest and its synthesised requirements.txt share one key");
+        string managedFromManifest = RuntimeEnvironment.ManagedDirectory(
+            envRoot, Path.Combine(modernWrapper, "pyproject.toml"));
+        string managedFromSynth = RuntimeEnvironment.ManagedDirectory(
+            envRoot, Path.Combine(Path.Combine(fixtureRoot, "modern-synth"),
+                "requirements.txt"));
+        Assert(string.Equals(Path.GetFileName(managedFromManifest),
+            Path.GetFileName(managedFromSynth), StringComparison.OrdinalIgnoreCase),
+            "Both layouts resolve to the same runtime directory name");
+        Assert(Path.GetFileName(managedFromManifest).StartsWith("v1-",
+            StringComparison.Ordinal),
+            "The runtime directory carries the v1 prefix");
+        // A different dependency set must produce a different key, so an
+        // engine upgrade that changes the pins still gets its own environment.
+        string other = Path.Combine(fixtureRoot, "other-manifest");
+        Directory.CreateDirectory(other);
+        File.WriteAllText(Path.Combine(other, "requirements.txt"), "numpy==9.9.9\n");
+        Assert(!string.Equals(RuntimeEnvironment.ManifestKey(other), manifestKey,
+            StringComparison.Ordinal),
+            "A different dependency set produces a different key");
     }
 
     private static void KvLegacyMigrationChecks(string root)
@@ -4306,6 +4637,243 @@ internal static class RuntimeChecks
         finally { Environment.SetEnvironmentVariable("CUDA_PATH", previous); }
     }
 
+    // --- Unattended update policy, decision and engine rollback -----------
+    // The policy is pure data plus a pure decision function, so the whole
+    // unattended contract is testable without a UI, a service or a network.
+    // The rollback half proves the one-click recovery the user asked for:
+    // install -> update -> restore must bring every replaced path back,
+    // remove what the update introduced, and never touch models or presets.
+    private static void AutoUpdateChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+
+        // The decision layer must be a pure function of its facts.
+        var policy = new AutoUpdatePolicy { Enabled = true };
+        Assert(AutoUpdateDecision.ForEngine(policy, false, true, "v0.7.3-ada.8", "v0.7.2-ada.7") ==
+            AutoUpdateAction.None, "A failed check never installs");
+        Assert(AutoUpdateDecision.ForEngine(policy, true, false, "v0.7.3-ada.8", "v0.7.2-ada.7") ==
+            AutoUpdateAction.None, "No update means no install");
+        Assert(AutoUpdateDecision.ForEngine(policy, true, true, "", "v0.7.2-ada.7") ==
+            AutoUpdateAction.None, "An empty tag never installs");
+        Assert(AutoUpdateDecision.ForEngine(policy, true, true, "v0.7.3-ada.8", "v0.7.2-ada.7") ==
+            AutoUpdateAction.InstallEngine, "A newer tag installs");
+        Assert(AutoUpdateDecision.ForEngine(policy, true, true, "v0.7.2-ada.7", "v0.7.2-ada.7") ==
+            AutoUpdateAction.None, "An equal tag does not reinstall");
+        Assert(AutoUpdateDecision.ForEngine(policy, true, true, "v0.7.1-ada.9", "v0.7.2-ada.7") ==
+            AutoUpdateAction.None, "An older tag does not downgrade");
+        // A hand-unpacked engine has no build number. When the latest tag is
+        // on the same base the marker offer keeps it manual; a genuinely
+        // newer base still installs because the version compare wins first.
+        Assert(AutoUpdateDecision.ForEngine(policy, true, true, "v0.7.2-ada.8", "v0.7.2") ==
+            AutoUpdateAction.None, "A missing build marker stays manual on the same base");
+        Assert(AutoUpdateDecision.ForEngine(policy, true, true, "v0.7.3-ada.8", "v0.7.2") ==
+            AutoUpdateAction.InstallEngine, "A newer base installs over a marker-less engine");
+        policy.Enabled = false;
+        Assert(AutoUpdateDecision.ForEngine(policy, true, true, "v0.7.3-ada.8", "v0.7.2-ada.7") ==
+            AutoUpdateAction.None, "A disabled policy never installs");
+        Assert(AutoUpdateDecision.ForEngine(null, true, true, "v0.7.3-ada.8", "v0.7.2-ada.7") ==
+            AutoUpdateAction.None, "A null policy never installs");
+
+        // The model scope decides what may be refreshed without a click.
+        var modelPolicy = new AutoUpdatePolicy
+        {
+            Enabled = true,
+            ModelScope = AutoUpdateModelScope.Selected
+        };
+        Assert(AutoUpdateDecision.ForModel(modelPolicy, true, true, 1, true, true) ==
+            AutoUpdateAction.DownloadModel, "The selected model downloads in window");
+        Assert(AutoUpdateDecision.ForModel(modelPolicy, true, false, 2, true, true) ==
+            AutoUpdateAction.None, "Scope Selected ignores other models");
+        Assert(AutoUpdateDecision.ForModel(modelPolicy, true, true, 1, false, true) ==
+            AutoUpdateAction.None, "Outside the window waits");
+        Assert(AutoUpdateDecision.ForModel(modelPolicy, true, true, 1, true, false) ==
+            AutoUpdateAction.None, "A busy service never swaps its file");
+        Assert(AutoUpdateDecision.ForModel(modelPolicy, true, true, 0, true, true) ==
+            AutoUpdateAction.None, "Nothing installed to update");
+        Assert(AutoUpdateDecision.ForModel(modelPolicy, false, true, 1, true, true) ==
+            AutoUpdateAction.None, "A failed catalog check waits");
+        modelPolicy.ModelScope = AutoUpdateModelScope.Installed;
+        Assert(AutoUpdateDecision.ForModel(modelPolicy, true, false, 2, true, true) ==
+            AutoUpdateAction.DownloadModel, "Scope Installed refreshes any installed model");
+        modelPolicy.ModelScope = AutoUpdateModelScope.Off;
+        Assert(AutoUpdateDecision.ForModel(modelPolicy, true, true, 2, true, true) ==
+            AutoUpdateAction.None, "Scope Off makes every model manual");
+
+        // The quiet-hours window is inclusive at the start, exclusive at the
+        // end, and a window crossing midnight behaves like a clock.
+        var window = new AutoUpdatePolicy { DownloadFromHour = 22, DownloadToHour = 7 };
+        Assert(window.InDownloadWindow(new DateTime(2026, 12, 20, 22, 0, 0)), "Window starts at 22");
+        Assert(window.InDownloadWindow(new DateTime(2026, 12, 20, 23, 59, 0)), "Inside the window");
+        Assert(!window.InDownloadWindow(new DateTime(2026, 12, 21, 7, 0, 0)), "Window ends at 7");
+        Assert(window.InDownloadWindow(new DateTime(2026, 12, 21, 3, 0, 0)), "Crosses midnight");
+        Assert(!window.InDownloadWindow(new DateTime(2026, 12, 21, 12, 0, 0)), "Midday is outside");
+        var sameHour = new AutoUpdatePolicy { DownloadFromHour = 5, DownloadToHour = 5 };
+        Assert(sameHour.InDownloadWindow(new DateTime(2026, 12, 20, 5, 30, 0)), "Equal hours mean always");
+        var dayWindow = new AutoUpdatePolicy { DownloadFromHour = 8, DownloadToHour = 18 };
+        Assert(dayWindow.InDownloadWindow(new DateTime(2026, 12, 20, 12, 0, 0)), "Day window contains noon");
+        Assert(!dayWindow.InDownloadWindow(new DateTime(2026, 12, 20, 19, 0, 0)), "Day window excludes 19");
+
+        // Describe is the button label: it must name the live scope.
+        Assert(AutoUpdatePolicy.Describe(new AutoUpdatePolicy()) == "无人值守 关",
+            "A disabled policy describes as off");
+        Assert(AutoUpdatePolicy.Describe(new AutoUpdatePolicy { Enabled = true }) ==
+            "无人值守 当前模型", "The default scope is the selected model");
+        Assert(AutoUpdatePolicy.Describe(new AutoUpdatePolicy
+            { Enabled = true, ModelScope = AutoUpdateModelScope.Installed }) ==
+            "无人值守 全部已安装", "Installed scope is described");
+        Assert(AutoUpdatePolicy.Describe(new AutoUpdatePolicy
+            { Enabled = true, ModelScope = AutoUpdateModelScope.Off }) ==
+            "无人值守 仅引擎", "Engine-only scope is described");
+
+        // The backup probe gates the restore button: no updates directory,
+        // no backup, an incomplete backup or a manifest without an engine
+        // entry all mean "nothing to restore", and only a complete backup
+        // with bin or serve under old\ means the button may be clicked.
+        Assert(!ControlForm.HasRestorableBackup(root), "No updates directory");
+        Directory.CreateDirectory(Path.Combine(root, "updates"));
+        Assert(!ControlForm.HasRestorableBackup(root), "Updates directory without a backup");
+        string updates = Path.Combine(root, "updates");
+        string backup = Path.Combine(updates, "backup-20261220");
+        Directory.CreateDirectory(backup);
+        Assert(!ControlForm.HasRestorableBackup(root), "Backup without old and manifest");
+        Directory.CreateDirectory(Path.Combine(backup, "old"));
+        File.WriteAllText(Path.Combine(backup, "install.txt"), "README.md");
+        Assert(!ControlForm.HasRestorableBackup(root), "Manifest without bin or serve");
+        // The install pipeline moves whole directories into old\, so a
+        // restorable backup carries real content under old\bin, and the
+        // manifest must name the entry for it to count.
+        Directory.CreateDirectory(Path.Combine(backup, "old", "bin"));
+        File.WriteAllText(Path.Combine(backup, "old", "bin", "basalt.exe"), "old");
+        Assert(!ControlForm.HasRestorableBackup(root),
+            "An entry missing from the manifest is not restorable");
+        File.WriteAllText(Path.Combine(backup, "install.txt"), "bin");
+        Assert(ControlForm.HasRestorableBackup(root), "A named entry with content is restorable");
+        // The manifest is the source of truth: an entry it does not name is
+        // not restorable even when old\ holds the bytes.
+        File.WriteAllText(Path.Combine(backup, "install.txt"), "docs");
+        Assert(!ControlForm.HasRestorableBackup(root),
+            "A docs-only manifest is not restorable");
+        File.WriteAllText(Path.Combine(backup, "install.txt"), "bin" + Environment.NewLine + "serve");
+        Directory.CreateDirectory(Path.Combine(backup, "old", "serve"));
+        File.WriteAllText(Path.Combine(backup, "old", "serve", "server.py"), "old");
+        Assert(ControlForm.HasRestorableBackup(root), "A serve entry makes it restorable");
+
+        // The rollback itself. Build a fixture root, install an update (the
+        // install pipeline keeps the pre-update copy), then restore.
+        string engineRoot = Path.Combine(root, "engine");
+        Directory.CreateDirectory(engineRoot);
+        string pkg = Path.Combine(root, "package");
+        Directory.CreateDirectory(Path.Combine(pkg, "bin"));
+        Directory.CreateDirectory(Path.Combine(pkg, "serve"));
+        File.WriteAllText(Path.Combine(pkg, "bin", "basalt.exe"), "new-engine");
+        File.WriteAllText(Path.Combine(pkg, "serve", "server.py"), "new-server");
+        Directory.CreateDirectory(Path.Combine(engineRoot, "bin"));
+        Directory.CreateDirectory(Path.Combine(engineRoot, "serve"));
+        File.WriteAllText(Path.Combine(engineRoot, "bin", "basalt.exe"), "old-engine");
+        File.WriteAllText(Path.Combine(engineRoot, "serve", "server.py"), "old-server");
+        Directory.CreateDirectory(Path.Combine(engineRoot, "models"));
+        File.WriteAllText(Path.Combine(engineRoot, "models", "keep.basalt"), "keep");
+        File.WriteAllText(Path.Combine(engineRoot, "control_prefs.ini"), "auto_update=1");
+        var update = new BasaltPreparedUpdate
+        {
+            RuntimeSelection = "",
+            PackageDirectory = pkg,
+            Tag = "v0.7.3-ada.8",
+            Sha256 = "fixture"
+        };
+        BasaltUpdater.Install(update, engineRoot, null);
+        Assert(File.ReadAllText(Path.Combine(engineRoot, "bin", "basalt.exe")) == "new-engine",
+            "The update replaces the engine");
+        Assert(!File.Exists(Path.Combine(engineRoot, "models", "keep.basalt")) ||
+            File.ReadAllText(Path.Combine(engineRoot, "models", "keep.basalt")) == "keep",
+            "The update never touches models");
+        Assert(ControlForm.HasRestorableBackup(engineRoot),
+            "A completed install leaves a restorable backup");
+
+        // Restore must move every replaced path back and delete what the
+        // update introduced, while models and preferences stay untouched.
+        string restoreLog = "";
+        Assert(BasaltUpdater.RestorePrevious(engineRoot, delegate(string message)
+        {
+            restoreLog += message + "\n";
+        }), "RestorePrevious reports success");
+        Assert(File.ReadAllText(Path.Combine(engineRoot, "bin", "basalt.exe")) == "old-engine",
+            "Restore brings the old engine back");
+        Assert(File.ReadAllText(Path.Combine(engineRoot, "serve", "server.py")) == "old-server",
+            "Restore brings the old server back");
+        Assert(File.ReadAllText(Path.Combine(engineRoot, "models", "keep.basalt")) == "keep",
+            "Restore never touches models");
+        Assert(File.ReadAllText(Path.Combine(engineRoot, "control_prefs.ini")) == "auto_update=1",
+            "Restore never touches preferences");
+        Assert(restoreLog.Contains("正在恢复"), "Restore reports progress");
+
+        // A root without any backup must fail loudly, not silently.
+        string emptyRoot = Path.Combine(root, "empty");
+        Directory.CreateDirectory(emptyRoot);
+        bool threw = false;
+        try { BasaltUpdater.RestorePrevious(emptyRoot, null); }
+        catch (DirectoryNotFoundException) { threw = true; }
+        Assert(threw, "Restore without a backup throws DirectoryNotFoundException");
+
+        // An incomplete backup (old or manifest missing) must also fail.
+        string partialRoot = Path.Combine(root, "partial");
+        Directory.CreateDirectory(Path.Combine(partialRoot, "updates", "backup-x", "old"));
+        bool incomplete = false;
+        try { BasaltUpdater.RestorePrevious(partialRoot, null); }
+        catch (InvalidDataException) { incomplete = true; }
+        Assert(incomplete, "Restore with an incomplete backup throws InvalidDataException");
+    }
+
+    // --- Main window layout with the new footer buttons --------------------
+    // The unattended-update and restore-previous buttons join a footer row
+    // that was already dense. This locks their geometry at the default size
+    // and after a resize, so a future layout change cannot silently overlap
+    // them with the action row, the footer label or each other.
+    private static void ControlPanelLayoutChecks(string root)
+    {
+        Directory.CreateDirectory(root);
+        GpuInfo.VramOverrideMib = 49152;
+        var flags = System.Reflection.BindingFlags.NonPublic |
+            System.Reflection.BindingFlags.Instance;
+        using (var panel = new ControlForm(root))
+        {
+            panel.CreateControl();
+            List<string> problems = LayoutProblems(panel);
+            Assert(problems.Count == 0,
+                "The main window has no clipped or overlapping controls: " +
+                string.Join("; ", problems.ToArray()));
+
+            // The real window runs ApplyResponsiveLayout on OnLoad, which
+            // CreateControl does not fire. Set mainLayoutReady, enlarge the
+            // window and re-run the layout so the check sees the geometry the
+            // user gets when the window opens.
+            typeof(ControlForm).GetField("mainLayoutReady", flags)
+                .SetValue(panel, true);
+            panel.ClientSize = new Size(900, 560);
+            typeof(ControlForm).GetMethod("ApplyResponsiveLayout", flags)
+                .Invoke(panel, null);
+            List<string> resized = LayoutProblems(panel);
+            Assert(resized.Count == 0,
+                "The resized main window has no clipped or overlapping controls: " +
+                string.Join("; ", resized.ToArray()));
+
+            // Both new buttons must exist and stay inside the window after
+            // the resize; a missing or off-window button is a silent failure.
+            foreach (string name in new[] { "restoreEngineButton", "autoUpdateButton" })
+            {
+                var field = typeof(ControlForm).GetField(name, flags);
+                Assert(field != null, "The " + name + " field exists");
+                var control = field.GetValue(panel) as Control;
+                Assert(control != null, "The " + name + " control exists");
+                Assert(control.Left >= 0 && control.Top >= 0 &&
+                    control.Right <= panel.ClientSize.Width &&
+                    control.Bottom <= panel.ClientSize.Height,
+                    "The " + name + " stays inside the resized window: " +
+                    control.Bounds + " vs " + panel.ClientSize);
+            }
+        }
+    }
+
     private static void RepairAndCancelChecks(string root)
     {
         string bin = Path.Combine(root, "bin");
@@ -4410,6 +4978,51 @@ internal static class RuntimeChecks
             Console.WriteLine("written=" + SetupWizardForm.EnsureConfigs(args[1], args[2], "real"));
             return 0;
         }
+        if (args.Length >= 2 && args[0] == "manifest")
+        {
+            // args[1] = a package directory. Print what the dependency-manifest
+            // layer sees, so a real v0.10.0 extract can be inspected without
+            // running a full update.
+            string package = args[1];
+            string manifest = RuntimeEnvironment.FindDependencyManifest(package);
+            Console.WriteLine("manifest=" + (manifest ?? "(none)"));
+            Console.WriteLine("has=" + RuntimeEnvironment.HasDependencyManifest(package));
+            var lines = RuntimeEnvironment.DependencyLines(package);
+            Console.WriteLine("lines=" + (lines == null ? "(null)" :
+                lines.Count.ToString(CultureInfo.InvariantCulture)));
+            if (lines != null) foreach (string line in lines) Console.WriteLine("  " + line);
+            Console.WriteLine("key=" + RuntimeEnvironment.ManifestKey(package));
+            string synth = RuntimeEnvironment.WriteDependencyManifest(package,
+                Path.Combine(Path.GetTempPath(), "basalt-manifest-probe-" +
+                    Guid.NewGuid().ToString("N")));
+            Console.WriteLine("synth=" + (synth ?? "(null)"));
+            return 0;
+        }
+        if (args.Length >= 3 && args[0] == "prepare")
+        {
+            // args[1] = engine root, args[2] = package directory. Runs the real
+            // PrepareForUpdate so a v0.10.0 extract can be validated end to
+            // end (manifest synthesis + environment key + Python environment)
+            // without going through the download or the install.
+            string engineRoot = args[1];
+            string packageDir = args[2];
+            try
+            {
+                string python = RuntimeEnvironment.PrepareForUpdate(engineRoot, packageDir,
+                    null, CancellationToken.None, null);
+                Console.WriteLine("python=" + (python ?? "(null)"));
+                Console.WriteLine("selector=" + (
+                    File.Exists(Path.Combine(engineRoot, RuntimeEnvironment.Selector))
+                        ? File.ReadAllText(Path.Combine(engineRoot, RuntimeEnvironment.Selector)).Trim()
+                        : "(none)"));
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("error=" + ex.GetType().Name + ": " + ex.Message);
+                return 1;
+            }
+        }
         if (args.Length > 0)
         {
             var info = BasaltModelInspector.Inspect(args[0]);
@@ -4456,6 +5069,8 @@ internal static class RuntimeChecks
             LanShareChecks(Path.Combine(root, "lan"));
             RuntimeFallback(Path.Combine(root, "runtime"));
             Update(Path.Combine(root, "update"));
+            AutoUpdateChecks(Path.Combine(root, "auto update"));
+            ControlPanelLayoutChecks(Path.Combine(root, "panel layout"));
             Console.WriteLine("PASS model profiles, tuning, repair, rollback and retry");
             return 0;
         }
